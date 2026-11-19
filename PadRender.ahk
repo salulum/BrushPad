@@ -504,3 +504,263 @@ PushXYPadSurface(surface, tint, bg, newTint := "")
         MiniPadLastRender := A_TickCount
     return true
 }
+
+; =====================================================================
+; Command strip (add / edit / delete / spread) drawn from cmd-sticky-mini.svg
+; The SVG must be exported with FLATTENED transforms: only <path> (M L H V C Z, absolute),
+; <circle> and <rect> with a plain fill ("fill:rgb(r,g,b)" or "fill:#rrggbb", optional
+; "fill-opacity"). Elements are drawn in document order, scaled from the viewBox to the
+; strip size, with alpha (layered window, like the pads).
+; =====================================================================
+
+global CmdStripSvgFile := A_ScriptDir . "\cmd-sticky-mini.svg"
+global CmdStripSvgData := ""
+
+; Reads and parses the SVG once. Throws an Error with a readable message when the file is
+; not usable (the caller then keeps the PNG strip).
+GetCmdStripSvgData()
+{
+    global CmdStripSvgFile, CmdStripSvgData
+
+    if (IsObject(CmdStripSvgData))
+        return CmdStripSvgData
+    text := FileRead(CmdStripSvgFile, "UTF-8")
+    if RegExMatch(text, "i)\btransform\s*=")
+        throw Error("The SVG still contains a transform: export it with flattened transforms.")
+    if !RegExMatch(text, 'i)<svg\b[^>]*\bviewBox\s*=\s*"\s*(\S+)[\s,]+(\S+)[\s,]+(\S+)[\s,]+(\S+)\s*"', &vb)
+        throw Error("The SVG has no viewBox.")
+    if (!IsNumber(vb[3]) || !IsNumber(vb[4]) || Number(vb[3]) <= 0 || Number(vb[4]) <= 0)
+        throw Error("The SVG viewBox is not valid.")
+
+    elements := []
+    pos := 1
+    while RegExMatch(text, "i)<(path|circle|rect)\b([^>]*)>", &m, pos) {
+        pos := m.Pos + m.Len
+        kind := StrLower(m[1])
+        attrs := m[2]
+        style := GetSvgAttr(attrs, "style")
+
+        color := ""
+        if RegExMatch(style, "i)fill\s*:\s*rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", &f)
+            color := Format("{:02X}{:02X}{:02X}", Integer(f[1]), Integer(f[2]), Integer(f[3]))
+        else if RegExMatch(style, "i)fill\s*:\s*#([0-9a-f]{6})\b", &f)
+            color := StrUpper(f[1])
+        if (color = "")
+            continue                                  ; fill:none or no fill: nothing to draw
+        opacity := 1
+        if RegExMatch(style, "i)fill-opacity\s*:\s*([0-9.]+)", &o) && IsNumber(o[1])
+            opacity := Min(1, Max(0, Number(o[1])))
+        alpha := Round(opacity * 255)
+
+        if (kind = "path") {
+            elements.Push({kind: "path", color: color, alpha: alpha, ops: ParseSvgPathOps(GetSvgAttr(attrs, "d"))})
+        } else if (kind = "circle") {
+            elements.Push({kind: "circle", color: color, alpha: alpha
+                , cx: GetSvgNumber(attrs, "cx"), cy: GetSvgNumber(attrs, "cy"), r: GetSvgNumber(attrs, "r")})
+        } else {
+            elements.Push({kind: "rect", color: color, alpha: alpha
+                , x: GetSvgNumber(attrs, "x"), y: GetSvgNumber(attrs, "y")
+                , w: GetSvgNumber(attrs, "width"), h: GetSvgNumber(attrs, "height")})
+        }
+    }
+    if (!elements.Length)
+        throw Error("The SVG has no drawable element.")
+    CmdStripSvgData := {w: Number(vb[3]), h: Number(vb[4]), elements: elements}
+    return CmdStripSvgData
+}
+
+GetSvgAttr(attrs, name)
+{
+    return RegExMatch(attrs, "i)(?:^|\s)" . name . '\s*=\s*"([^"]*)"', &a) ? a[1] : ""
+}
+
+GetSvgNumber(attrs, name)
+{
+    value := GetSvgAttr(attrs, name)
+    if !IsNumber(value)
+        throw Error("Missing or invalid SVG value: " . name)
+    return Number(value)
+}
+
+; Path data (absolute M L H V C Z) -> list of ops with explicit start points:
+;   ["M"], ["L", x1, y1, x2, y2], ["C", x1, y1, c1x, c1y, c2x, c2y, x2, y2], ["Z"]
+ParseSvgPathOps(d)
+{
+    ops := []
+    cmd := ""
+    nums := []
+    curX := 0, curY := 0, startX := 0, startY := 0
+    pos := 1
+    while RegExMatch(d, "([A-Za-z])|(-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)", &t, pos) {
+        pos := t.Pos + t.Len
+        if (t[1] != "") {
+            cmd := t[1]
+            if (nums.Length)
+                throw Error("Incomplete SVG path data.")
+            if !InStr("MLHVCZ", cmd, true)
+                throw Error("Unsupported SVG path command: " . cmd)
+            if (cmd = "Z") {
+                ops.Push(["Z"])
+                curX := startX, curY := startY
+            }
+            continue
+        }
+        nums.Push(Number(t[2]))
+        need := (cmd = "M" || cmd = "L") ? 2 : (cmd = "H" || cmd = "V") ? 1 : (cmd = "C") ? 6 : 0
+        if (need = 0)
+            throw Error("Unexpected number in SVG path data.")
+        if (nums.Length < need)
+            continue
+        if (cmd = "M") {
+            ops.Push(["M"])
+            curX := nums[1], curY := nums[2]
+            startX := curX, startY := curY
+            cmd := "L"                                ; extra pairs after M are implicit lines
+        } else if (cmd = "L") {
+            ops.Push(["L", curX, curY, nums[1], nums[2]])
+            curX := nums[1], curY := nums[2]
+        } else if (cmd = "H") {
+            ops.Push(["L", curX, curY, nums[1], curY])
+            curX := nums[1]
+        } else if (cmd = "V") {
+            ops.Push(["L", curX, curY, curX, nums[1]])
+            curY := nums[1]
+        } else {
+            ops.Push(["C", curX, curY, nums[1], nums[2], nums[3], nums[4], nums[5], nums[6]])
+            curX := nums[5], curY := nums[6]
+        }
+        nums := []
+    }
+    if (nums.Length)
+        throw Error("Incomplete SVG path data.")
+    if (!ops.Length)
+        throw Error("Empty SVG path.")
+    return ops
+}
+
+; Layered window + 32-bit alpha bitmap of w x h pixels, hidden. Same recipe as the pads;
+; DestroyBigStickySurface() releases it.
+CreateCmdStripSurface(x, y, w, h)
+{
+    GetCmdStripSvgData()                              ; fail early, before any window exists
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
+    g.MarginX := 0, g.MarginY := 0
+    g.Show(Format("Hide x{} y{} w{} h{}", x, y, w, h))
+    bmi := Buffer(40, 0)
+    NumPut("UInt", 40, bmi, 0), NumPut("Int", w, bmi, 4)
+    NumPut("Int", -h, bmi, 8), NumPut("UShort", 1, bmi, 12)
+    NumPut("UShort", 32, bmi, 14), NumPut("UInt", 0, bmi, 16)
+    NumPut("UInt", w * h * 4, bmi, 20)
+    screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
+    bits := 0
+    try {
+        bitmap := DllCall("gdi32\CreateDIBSection", "Ptr", screenDC, "Ptr", bmi
+            , "UInt", 0, "Ptr*", &bits, "Ptr", 0, "UInt", 0, "Ptr")
+    } finally DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDC)
+    if !bitmap {
+        g.Destroy()
+        throw Error("Could not create the command strip alpha bitmap.")
+    }
+    dc := DllCall("gdi32\CreateCompatibleDC", "Ptr", 0, "Ptr")
+    oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
+    surface := {key: "__cmd_strip__", gui: g, hwnd: g.Hwnd, dc: dc, bitmap: bitmap
+        , oldBitmap: oldBitmap, bits: bits, x: x, y: y, w: w, h: h}
+    try {
+        RenderCmdStripSurface(surface)
+    } catch as err {
+        DestroyBigStickySurface(surface)
+        throw err
+    }
+    return surface
+}
+
+RenderCmdStripSurface(surface)
+{
+    EnsurePadGdipStarted()
+    data := GetCmdStripSvgData()
+    w := surface.w, h := surface.h
+    bitmap := 0, graphics := 0, brush := 0
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h
+        , "Int", w * 4, "Int", 0x000E200B, "Ptr", surface.bits, "Ptr*", &bitmap, "UInt")
+        , "wrap the command strip bitmap")
+    try {
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bitmap
+            , "Ptr*", &graphics, "UInt"), "create the command strip graphics context")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipGraphicsClear", "Ptr", graphics, "UInt", 0)
+            , "clear the command strip")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetCompositingMode", "Ptr", graphics
+            , "Int", 0, "UInt"), "set the command strip alpha composition")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", graphics
+            , "Int", 4, "UInt"), "enable antialiasing for the command strip")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics
+            , "Int", 4, "UInt"), "set the command strip pixel alignment")
+        ; viewBox units -> pixels
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", graphics
+            , "Float", w / data.w, "Float", h / data.h, "Int", 0, "UInt")
+            , "scale the command strip")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", 0
+            , "Ptr*", &brush, "UInt"), "create the command strip brush")
+
+        for el in data.elements {
+            DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", PadColorWithAlpha(el.color, el.alpha))
+            if (el.kind = "circle") {
+                DllCall("gdiplus\GdipFillEllipse", "Ptr", graphics, "Ptr", brush
+                    , "Float", el.cx - el.r, "Float", el.cy - el.r, "Float", 2 * el.r, "Float", 2 * el.r)
+            } else if (el.kind = "rect") {
+                DllCall("gdiplus\GdipFillRectangle", "Ptr", graphics, "Ptr", brush
+                    , "Float", el.x, "Float", el.y, "Float", el.w, "Float", el.h)
+            } else {
+                FillCmdStripPath(graphics, brush, el.ops)
+            }
+        }
+    } finally {
+        if (brush)
+            DllCall("gdiplus\GdipDeleteBrush", "Ptr", brush, "UInt")
+        if (graphics)
+            DllCall("gdiplus\GdipDeleteGraphics", "Ptr", graphics, "UInt")
+        if (bitmap)
+            DllCall("gdiplus\GdipDisposeImage", "Ptr", bitmap, "UInt")
+    }
+}
+
+FillCmdStripPath(graphics, brush, ops)
+{
+    path := 0
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path, "UInt")   ; 0 = alternate (evenodd)
+        , "create a command strip path")
+    try {
+        for op in ops {
+            kind := op[1]
+            if (kind = "M") {
+                DllCall("gdiplus\GdipStartPathFigure", "Ptr", path)
+            } else if (kind = "L") {
+                DllCall("gdiplus\GdipAddPathLine", "Ptr", path
+                    , "Float", op[2], "Float", op[3], "Float", op[4], "Float", op[5])
+            } else if (kind = "C") {
+                DllCall("gdiplus\GdipAddPathBezier", "Ptr", path
+                    , "Float", op[2], "Float", op[3], "Float", op[4], "Float", op[5]
+                    , "Float", op[6], "Float", op[7], "Float", op[8], "Float", op[9])
+            } else {
+                DllCall("gdiplus\GdipClosePathFigure", "Ptr", path)
+            }
+        }
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipFillPath", "Ptr", graphics, "Ptr", brush
+            , "Ptr", path, "UInt"), "draw a command strip path")
+    } finally {
+        DllCall("gdiplus\GdipDeletePath", "Ptr", path, "UInt")
+    }
+}
+
+; Shows the rendered strip at surface.x / surface.y (also used to move it).
+PushCmdStripSurface(surface)
+{
+    blend := Buffer(4, 0)
+    NumPut("UChar", 0, blend, 0), NumPut("UChar", 0, blend, 1)
+    NumPut("UChar", 255, blend, 2), NumPut("UChar", 1, blend, 3)
+    dst := Buffer(8, 0), src := Buffer(8, 0), dim := Buffer(8, 0)
+    NumPut("Int", surface.x, dst, 0), NumPut("Int", surface.y, dst, 4)
+    NumPut("Int", surface.w, dim, 0), NumPut("Int", surface.h, dim, 4)
+    return DllCall("user32\UpdateLayeredWindow", "Ptr", surface.hwnd, "Ptr", 0
+        , "Ptr", dst, "Ptr", dim, "Ptr", surface.dc, "Ptr", src, "UInt", 0
+        , "Ptr", blend, "UInt", 2, "Int")
+}

@@ -56,10 +56,10 @@ UiPadSize()
 
 ; ---- Command strip (add / edit / delete / spread), left of the pad ------------------
 ; The strip is 34 x 102 at 100 %: its height is the pad plus its 1 px borders, its
-; width is 34 % of the pad.
+; width is a third of its height (the 34:102 viewBox of cmd-sticky-mini.svg).
 UiStripW()
 {
-    return Max(1, Round(UiPadSize() * 34 / 100))
+    return Max(1, Round(UiStripH() / 3))
 }
 
 UiStripH()
