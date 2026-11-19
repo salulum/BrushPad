@@ -52,6 +52,7 @@
 #SingleInstance Force
 
 #Include <UIA>
+#Include %A_ScriptDir%\UiScale.ahk   ; size of the Sticky interface (one scale, every metric)
 #Include %A_ScriptDir%\PadRender.ahk   ; GDI+ pad rendering + SVG relief
 #Include %A_ScriptDir%\DotWindow.ahk   ; color dot window
 
@@ -96,7 +97,7 @@ global MixingPaletteCanvasId := "MainWindow.DockPaleteMixer.PanelColorMixingPale
 ; Mini mode: water/opacity pad. It replaces the "XY-Water-Opacity3" reference panel:
 ; X = water, Y = opacity, tinted with the current brush color (same rendering and
 ; background options as the Big Sticky squares).
-global MiniPadSize := 100               ; side of the square, in pixels (same as the Big squares)
+global MiniPadSize := UiPadSize()       ; side of the square, in pixels (same as the Big squares)
 global MiniPadSurface := ""
 global MiniPadCmdGui := ""
 global MiniPadVisible := false
@@ -4166,7 +4167,7 @@ ShowBigStickyCommand()
     if !BigStickyPositions.Has("__sticky_global_color__")
         return
     pos := BigStickyPositions["__sticky_global_color__"]
-    x := BigStickyX + pos.x - 34
+    x := BigStickyX + pos.x - UiStripW()
     y := BigStickyY + pos.y - 1
     if !IsObject(BigStickyCommandGui) {
         path := A_ScriptDir . "\cmd-sticky-mini.png"
@@ -4174,11 +4175,11 @@ ShowBigStickyCommand()
             return
         panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
         panel.MarginX := 0, panel.MarginY := 0
-        pic := panel.Add("Picture", "x0 y0 w34 h102", path)
+        pic := panel.Add("Picture", Format("x0 y0 w{} h{}", UiStripW(), UiStripH()), path)
         BigStickyCommandGui := panel
         BigStickyCommandHwnd := pic.Hwnd
     }
-    BigStickyCommandGui.Show(Format("NoActivate x{} y{} w34 h102", x, y))
+    BigStickyCommandGui.Show(Format("NoActivate x{} y{} w{} h{}", x, y, UiStripW(), UiStripH()))
 }
 
 IsMouseOverBigSticky()
@@ -4558,11 +4559,11 @@ FinishBigStickyGesture(key)
 
 GetBigStickyCommandAction(localY)
 {
-    if (localY < 31)
+    if (localY < UiStripZoneEnd(1))
         return "stickyAdd"
-    if (localY < 62)
+    if (localY < UiStripZoneEnd(2))
         return "stickyEdit"
-    if (localY < 91)
+    if (localY < UiStripZoneEnd(3))
         return "stickyDelete"
     return "stickySpread"
 }
@@ -4612,8 +4613,8 @@ TrackBigStickyMove()
     desiredX := BigStickyMoveOriginX + x - BigStickyMoveStartX
     desiredY := BigStickyMoveOriginY + y - BigStickyMoveStartY
     if IsObject(BigStickyAnchorMon) {
-        BigStickyX := Max(BigStickyAnchorMon.l, Min(desiredX, BigStickyAnchorMon.r - 134))
-        BigStickyY := Max(BigStickyAnchorMon.t, Min(desiredY, BigStickyAnchorMon.b - 118))
+        BigStickyX := Max(BigStickyAnchorMon.l, Min(desiredX, BigStickyAnchorMon.r - UiBigBlockW()))
+        BigStickyY := Max(BigStickyAnchorMon.t, Min(desiredY, BigStickyAnchorMon.b - UiBigBlockH()))
     } else {
         BigStickyX := desiredX, BigStickyY := desiredY
     }
@@ -4695,7 +4696,6 @@ ShowBigStickyHoverTip()
 PositionBigStickyHoverTip(panel)
 {
     global BigStickyHoverAction, BigStickyHoverTipGui
-    static actionCenterY := Map("stickyAdd", 15, "stickyEdit", 46, "stickyDelete", 76, "stickySpread", 96)
 
     if (!IsObject(panel) || !IsObject(BigStickyHoverTipGui) || BigStickyHoverAction = "")
         return
@@ -4705,7 +4705,7 @@ PositionBigStickyHoverTip(panel)
     x := panelX - tipW - 4
     if (x < mon.l + 4)
         x := panelX + panelW + 4      ; no room on the left: show it on the right of the strip
-    y := Max(mon.t + 4, Min(panelY + actionCenterY[BigStickyHoverAction] - tipH // 2, mon.b - tipH - 4))
+    y := Max(mon.t + 4, Min(panelY + UiStripCenterY(BigStickyHoverAction) - tipH // 2, mon.b - tipH - 4))
     BigStickyHoverTipGui.Show(Format("NoActivate x{} y{} w{} h{}", x, y, tipW, tipH))
 }
 
@@ -4794,13 +4794,13 @@ RefreshBigStickyGroupCore()
     } else if (mon.idx != BigStickyAnchorMon.idx || mon.l != BigStickyAnchorMon.l
         || mon.t != BigStickyAnchorMon.t || mon.r != BigStickyAnchorMon.r || mon.b != BigStickyAnchorMon.b) {
         BigStickyAnchorMon := mon
-        BigStickyX := Max(mon.l, Min(BigStickyX, mon.r - 102))
-        BigStickyY := Max(mon.t, Min(BigStickyY, mon.b - 102))
+        BigStickyX := Max(mon.l, Min(BigStickyX, mon.r - UiStripH()))
+        BigStickyY := Max(mon.t, Min(BigStickyY, mon.b - UiStripH()))
     }
 
     if (!centerOnFirstShow) {
-        BigStickyX := Max(mon.l, Min(BigStickyX, mon.r - 134))
-        BigStickyY := Max(mon.t, Min(BigStickyY, mon.b - 118))
+        BigStickyX := Max(mon.l, Min(BigStickyX, mon.r - UiBigBlockW()))
+        BigStickyY := Max(mon.t, Min(BigStickyY, mon.b - UiBigBlockH()))
     }
 
     entries := [{key: StickyGlobalTileKey, color: GlobalColor, category: "Global"
@@ -4879,7 +4879,7 @@ RefreshBigStickyGroupCore()
             categories.Push(category)
     }
 
-    tileSize := 100, tileGap := 8, labelH := 18, nameH := 18
+    tileSize := UiPadSize(), tileGap := UiBigGap(), labelH := UiBigLabelH(), nameH := UiBigNameH()
     layout := BigStickyLayout
     workW := mon.r - mon.l, workH := mon.b - mon.t
     if (layout = "Auto") {
@@ -4922,7 +4922,7 @@ RefreshBigStickyGroupCore()
     groupW := layoutData.width, groupH := layoutData.height
     globalPos := tilePositions[StickyGlobalTileKey]
     groupW := Max(groupW, globalPos.x + tileSize)
-    groupH := Max(groupH, globalPos.y + 101)
+    groupH := Max(groupH, globalPos.y + UiPadSize() + 1)
     if (centerOnFirstShow) {
         BigStickyX := mon.l + Max(0, (workW - groupW) // 2)
         BigStickyY := mon.t + Max(0, (workH - groupH) // 2)
@@ -4930,7 +4930,7 @@ RefreshBigStickyGroupCore()
         if (layout = "Vertical")
             BigStickyX := groupW <= workW ? Max(mon.l, Min(BigStickyX, mon.r - groupW)) : mon.l
         else
-            BigStickyX := Max(mon.l, Min(BigStickyX, mon.r - 134))
+            BigStickyX := Max(mon.l, Min(BigStickyX, mon.r - UiBigBlockW()))
         BigStickyY := groupH <= workH ? Max(mon.t, Min(BigStickyY, mon.b - groupH)) : mon.t
     }
 
@@ -5079,33 +5079,34 @@ RefreshBigStickyGroupCore()
 BuildBigStickyPositions(groups, categories, layout, originX, originY, mon
     , tileSize, tileGap, labelH, nameH := 18)
 {
+    stripW := UiStripW()                ; margin kept free on the left for the command strip
     tiles := Map()
     labels := []
     names := []
-    maxX := 34
+    maxX := stripW
     maxY := labelH
     colStep := tileSize + tileGap       ; horizontal step
 
     if (layout = "Horizontal") {
         rightExtent := mon.r - originX
-        cursorX := 34
+        cursorX := stripW
         rowY := 0
         rowContentH := 0
         for category in categories {
             items := groups[category]
-            if (cursorX + tileSize > rightExtent && cursorX > 34) {
+            if (cursorX + tileSize > rightExtent && cursorX > stripW) {
                 rowY += rowContentH + tileGap
                 rowContentH := 0
-                cursorX := 34
+                cursorX := stripW
             }
             labels.Push({text: category, key: items[1].key, x: cursorX, y: rowY})
             rowContentH := Max(rowContentH, labelH)
             tileOffsetY := labelH
             for entry in items {
-                if (cursorX + tileSize > rightExtent && cursorX > 34) {
+                if (cursorX + tileSize > rightExtent && cursorX > stripW) {
                     rowY += rowContentH + tileGap
                     rowContentH := 0
-                    cursorX := 34
+                    cursorX := stripW
                     tileOffsetY := 0
                 }
                 px := cursorX
@@ -5122,7 +5123,7 @@ BuildBigStickyPositions(groups, categories, layout, originX, originY, mon
         }
     } else {
         availableH := mon.b - (originY + labelH)
-        columnX := 34
+        columnX := stripW
         cursorY := 0
         for category in categories {
             items := groups[category]
@@ -5308,9 +5309,9 @@ RefreshStickyTileRow()
     layout := (MiniStickyLayout = "Vertical") ? "Vertical" : "Horizontal"
     signature .= "|Layout:" . layout . "|Cluster"
 
-    ; Water/opacity pad block (34 px command strip + square): left of the palette in
+    ; Water/opacity pad block (command strip + square): left of the palette in
     ; Horizontal layout, above it in Vertical layout.
-    padBlockW := 34 + MiniPadSize
+    padBlockW := UiStripW() + MiniPadSize
     padBlockH := MiniPadSize + 2
     padGap := 6
     padOffX := 0, padOffY := 0
@@ -7524,7 +7525,7 @@ IsMouseOverStickyTile()
 ; MINI WATER / OPACITY PAD
 ; A square (same rendering and background options as the Big Sticky squares) that
 ; replaces the reference panel: X = water, Y = opacity, tinted with the current brush
-; color. A 34 px command strip (add / edit / delete / spread) sits on its left.
+; color. A command strip (add / edit / delete / spread) sits on its left.
 ; =====================================
 IsMouseOverXYPad()
 {
@@ -7563,14 +7564,14 @@ GetXYPositionFast(mX, mY, &pctX, &pctY, clamp := false)
     return "zone"
 }
 
-; x, y = top-left of the pad block (the command strip); the square starts 34 px to the right.
+; x, y = top-left of the pad block (the command strip); the square starts one strip width to the right.
 ShowMiniPad(x, y)
 {
     global MiniPadSize, MiniPadSurface, MiniPadCmdGui, MiniPadVisible
     global MiniPadRect, MiniPadCmdRect, LastDotSyncKey
     global MiniPadPendingColor
 
-    padX := x + 34
+    padX := x + UiStripW()
     padY := y + 1
     GetMiniPadValues(&color, &water, &opacity)
     color := NormalizeStickyHexColor(color)
@@ -7611,15 +7612,15 @@ ShowMiniPad(x, y)
         if FileExist(path) {
             panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
             panel.MarginX := 0, panel.MarginY := 0
-            panel.Add("Picture", "x0 y0 w34 h102", path)
+            panel.Add("Picture", Format("x0 y0 w{} h{}", UiStripW(), UiStripH()), path)
             MiniPadCmdGui := panel
             cmdNew := true
         }
     }
     if (IsObject(MiniPadCmdGui)) {
         if (moved || cmdNew)
-            MiniPadCmdGui.Show(Format("NoActivate x{} y{} w34 h102", x, y))
-        MiniPadCmdRect := {l: x, t: y, r: x + 34, b: y + 102}
+            MiniPadCmdGui.Show(Format("NoActivate x{} y{} w{} h{}", x, y, UiStripW(), UiStripH()))
+        MiniPadCmdRect := {l: x, t: y, r: x + UiStripW(), b: y + UiStripH()}
     } else {
         MiniPadCmdRect := {l: 0, t: 0, r: 0, b: 0}
     }

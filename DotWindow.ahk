@@ -9,12 +9,12 @@
 ;   MiniPadLastDotColor, MiniPadLastDotAppliedColor.
 ; =====================================================================
 
-global DotDiameter := 21           ; total size, including the white border
+global DotDiameter := UiDotDiameter()   ; total size, including the white border (UiScale.ahk)
 global DotBorderWidth := 1
 global DotOuterWidth := 1
 global DotOuterColor := "575757"
-global TintWidth := 5
-global OpacityWidth := 14
+global TintWidth := UiDotTintWidth()
+global OpacityWidth := DotDiameter - 2 * DotBorderWidth - TintWidth   ; the rest of the inside
 
 ; The one dot used by Big and Mini: gray ring, white border, a narrow band with the pure color and
 ; a main zone with the color as it comes out at the current opacity (simulated on white).
