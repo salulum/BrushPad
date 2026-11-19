@@ -100,6 +100,7 @@ global MixingPaletteCanvasId := "MainWindow.DockPaleteMixer.PanelColorMixingPale
 global MiniPadSize := UiPadSize()       ; side of the square, in pixels (same as the Big squares)
 global MiniPadSurface := ""
 global MiniPadCmdGui := ""
+global MiniPadCmdSurface := ""             ; alpha surface of the SVG command strip ("" = PNG fallback)
 global MiniPadVisible := false
 global MiniPadRect := {l: 0, t: 0, r: 0, b: 0}
 global MiniPadCmdRect := {l: 0, t: 0, r: 0, b: 0}
@@ -249,6 +250,7 @@ global BigStickyAutoSaveActiveColor := false
 global StickyBackgroundMode := "Transparent"
 global StickyBackgroundHex := "FFFFFF"
 global BigStickyCommandGui := ""
+global BigStickyCommandSurface := ""        ; alpha surface of the SVG command strip ("" = PNG fallback)
 global BigStickyCommandHwnd := 0
 global BigStickyCommandAction := ""
 global BigStickyHoverTipGui := ""
@@ -4160,9 +4162,29 @@ HideBigStickyDragGuard()
     BigStickyDragGuards := []
 }
 
+; The command strip drawn from cmd-sticky-mini.svg (layered window with alpha), or "" when the
+; SVG is missing or unusable: the caller then falls back to the PNG strip.
+CreateStickyCmdStrip(x, y)
+{
+    global CmdStripSvgFile
+    static warned := false
+
+    if !FileExist(CmdStripSvgFile)
+        return ""
+    try {
+        return CreateCmdStripSurface(x, y, UiStripW(), UiStripH())
+    } catch as err {
+        if (!warned) {
+            warned := true
+            ShowOSD("Command strip SVG unavailable (the PNG is used):`n" . err.Message, 4500)
+        }
+        return ""
+    }
+}
+
 ShowBigStickyCommand()
 {
-    global BigStickyCommandGui, BigStickyCommandHwnd, BigStickyPositions
+    global BigStickyCommandGui, BigStickyCommandHwnd, BigStickyCommandSurface, BigStickyPositions
     global BigStickyX, BigStickyY
     if !BigStickyPositions.Has("__sticky_global_color__")
         return
@@ -4170,16 +4192,30 @@ ShowBigStickyCommand()
     x := BigStickyX + pos.x - UiStripW()
     y := BigStickyY + pos.y - 1
     if !IsObject(BigStickyCommandGui) {
-        path := A_ScriptDir . "\cmd-sticky-mini.png"
-        if !FileExist(path)
-            return
-        panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
-        panel.MarginX := 0, panel.MarginY := 0
-        pic := panel.Add("Picture", Format("x0 y0 w{} h{}", UiStripW(), UiStripH()), path)
-        BigStickyCommandGui := panel
-        BigStickyCommandHwnd := pic.Hwnd
+        strip := CreateStickyCmdStrip(x, y)
+        if (IsObject(strip)) {
+            BigStickyCommandSurface := strip
+            BigStickyCommandGui := strip.gui
+            BigStickyCommandHwnd := strip.hwnd
+        } else {
+            path := A_ScriptDir . "\cmd-sticky-mini.png"
+            if !FileExist(path)
+                return
+            panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
+            panel.MarginX := 0, panel.MarginY := 0
+            pic := panel.Add("Picture", Format("x0 y0 w{} h{}", UiStripW(), UiStripH()), path)
+            BigStickyCommandGui := panel
+            BigStickyCommandHwnd := pic.Hwnd
+        }
     }
-    BigStickyCommandGui.Show(Format("NoActivate x{} y{} w{} h{}", x, y, UiStripW(), UiStripH()))
+    if (IsObject(BigStickyCommandSurface)) {
+        BigStickyCommandSurface.x := x
+        BigStickyCommandSurface.y := y
+        PushCmdStripSurface(BigStickyCommandSurface)
+        BigStickyCommandGui.Show("NoActivate")
+    } else {
+        BigStickyCommandGui.Show(Format("NoActivate x{} y{} w{} h{}", x, y, UiStripW(), UiStripH()))
+    }
 }
 
 IsMouseOverBigSticky()
@@ -7567,7 +7603,7 @@ GetXYPositionFast(mX, mY, &pctX, &pctY, clamp := false)
 ; x, y = top-left of the pad block (the command strip); the square starts one strip width to the right.
 ShowMiniPad(x, y)
 {
-    global MiniPadSize, MiniPadSurface, MiniPadCmdGui, MiniPadVisible
+    global MiniPadSize, MiniPadSurface, MiniPadCmdGui, MiniPadCmdSurface, MiniPadVisible
     global MiniPadRect, MiniPadCmdRect, LastDotSyncKey
     global MiniPadPendingColor
 
@@ -7608,18 +7644,33 @@ ShowMiniPad(x, y)
 
     cmdNew := false
     if (!IsObject(MiniPadCmdGui)) {
-        path := A_ScriptDir . "\cmd-sticky-mini.png"
-        if FileExist(path) {
-            panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
-            panel.MarginX := 0, panel.MarginY := 0
-            panel.Add("Picture", Format("x0 y0 w{} h{}", UiStripW(), UiStripH()), path)
-            MiniPadCmdGui := panel
+        strip := CreateStickyCmdStrip(x, y)
+        if (IsObject(strip)) {
+            MiniPadCmdSurface := strip
+            MiniPadCmdGui := strip.gui
             cmdNew := true
+        } else {
+            path := A_ScriptDir . "\cmd-sticky-mini.png"
+            if FileExist(path) {
+                panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
+                panel.MarginX := 0, panel.MarginY := 0
+                panel.Add("Picture", Format("x0 y0 w{} h{}", UiStripW(), UiStripH()), path)
+                MiniPadCmdGui := panel
+                cmdNew := true
+            }
         }
     }
     if (IsObject(MiniPadCmdGui)) {
-        if (moved || cmdNew)
-            MiniPadCmdGui.Show(Format("NoActivate x{} y{} w{} h{}", x, y, UiStripW(), UiStripH()))
+        if (moved || cmdNew) {
+            if (IsObject(MiniPadCmdSurface)) {
+                MiniPadCmdSurface.x := x
+                MiniPadCmdSurface.y := y
+                PushCmdStripSurface(MiniPadCmdSurface)
+                MiniPadCmdGui.Show("NoActivate")
+            } else {
+                MiniPadCmdGui.Show(Format("NoActivate x{} y{} w{} h{}", x, y, UiStripW(), UiStripH()))
+            }
+        }
         MiniPadCmdRect := {l: x, t: y, r: x + UiStripW(), b: y + UiStripH()}
     } else {
         MiniPadCmdRect := {l: 0, t: 0, r: 0, b: 0}
