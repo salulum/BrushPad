@@ -7,11 +7,35 @@
 ; value in pixels. Derived sizes (strip, zones...) are computed from the pad size so
 ; that the proportions stay exact at any scale.
 ;
-; Step 1: the scale is fixed at 100, so every function returns exactly the value that
-; used to be written as a literal in the main script.
+; The scale is read once, when the script starts, from the settings file:
+;   [StickyDisplay]
+;   Scale=150
+; (a percentage between 50 and 300; 100 or a missing/invalid value = normal size).
+; At 100 every function returns exactly the value that used to be a literal in the main
+; script. Changing the value needs a restart of the script for now.
 ; =====================================================================
 
-global UiScalePercent := 100
+global UiScaleMin := 50
+global UiScaleMax := 300
+global UiScalePercent := UiLoadScale()
+
+; Same file as StickyPresetsFile in the main script (that variable does not exist yet
+; when this file is included, so the path is repeated here).
+UiLoadScale()
+{
+    return UiClampScale(IniRead(A_ScriptDir . "\StickyBrushPresets.ini", "StickyDisplay", "Scale", "100"))
+}
+
+; Any text or number -> an integer between UiScaleMin and UiScaleMax (100 if not a number).
+UiClampScale(value)
+{
+    global UiScaleMin, UiScaleMax
+
+    value := Trim(value, " `t%")
+    if (!IsNumber(value))
+        return 100
+    return Max(UiScaleMin, Min(UiScaleMax, Round(value)))
+}
 
 ; Base value (pixels at 100 %) -> pixels at the current scale. A positive base never
 ; gives less than 1 px.
