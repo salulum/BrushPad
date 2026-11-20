@@ -1681,7 +1681,6 @@ ShowStickyModesGui(*)
     if (IsObject(StickyModesGui)) {
         try {
             StickyModesGui.Show()
-            BringStickyModesToFront()
             return
         }
         StickyModesGui := ""
@@ -1732,24 +1731,14 @@ ShowStickyModesGui(*)
     StickyModesCtrls := {mini: rMini, big: rBig, ddMini: ddMini, ddBig: ddBig
         , ddBg: ddBg, edHex: edHex, auto: cbAuto, ddScale: ddScale}
     RefreshStickyModesGui()
-    g.Show("AutoSize")
-    BringStickyModesToFront()
-}
-
-; The window is always-on-top, but the Sticky pads, dots and tiles are topmost windows too and
-; Rebelle can take the foreground: put the dialog back on top of all of them and activate it.
-BringStickyModesToFront()
-{
-    global StickyModesGui
-
-    if (!IsObject(StickyModesGui))
-        return
-    try {
-        hwnd := StickyModesGui.Hwnd
-        DllCall("user32\SetWindowPos", "Ptr", hwnd, "Ptr", -1
-            , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x43)     ; TOPMOST, no move/size, show
-        WinActivate("ahk_id " . hwnd)
-    }
+    ; Same placement as the Sticky presets picker: centered on the monitor of Rebelle's main window
+    ; (not where the tray menu was clicked).
+    g.Show("Hide AutoSize")
+    g.GetPos(, , &modesW, &modesH)
+    GetStickyPickerMonitorArea(&left, &top, &right, &bottom)
+    modesX := Max(left, Min(left + (right - left - modesW) // 2, right - modesW))
+    modesY := Max(top, Min(top + (bottom - top - modesH) // 2, bottom - modesH))
+    g.Show("x" . modesX . " y" . modesY)
 }
 
 CloseStickyModesGui(*)
@@ -4109,7 +4098,6 @@ ApplyUiScale(percent)
     SaveStickyPresets()
     RefreshStickyTileRow()
     RefreshStickyModesGui()
-    BringStickyModesToFront()                         ; the rebuilt pads are topmost windows too
     return true
 }
 
