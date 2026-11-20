@@ -37,6 +37,39 @@ UiClampScale(value)
     return Max(UiScaleMin, Min(UiScaleMax, Round(value)))
 }
 
+; Applies a new scale while the script runs (the caller rebuilds the windows afterwards).
+UiSetScale(percent)
+{
+    global UiScalePercent
+
+    UiScalePercent := UiClampScale(percent)
+}
+
+; Entries of the "UI Scale" list. The current value is added when it is not one of the presets
+; (for example Scale=130 typed in the settings file).
+UiScaleChoices()
+{
+    global UiScalePercent
+    static presets := [50, 75, 100, 125, 150, 175, 200, 250, 300]
+
+    handled := false
+    for value in presets {
+        if (value = UiScalePercent)
+            handled := true
+    }
+    choices := []
+    for value in presets {
+        if (!handled && UiScalePercent < value) {
+            choices.Push(UiScalePercent . " %")
+            handled := true
+        }
+        choices.Push(value . " %")
+    }
+    if (!handled)
+        choices.Push(UiScalePercent . " %")
+    return choices
+}
+
 ; Base value (pixels at 100 %) -> pixels at the current scale. A positive base never
 ; gives less than 1 px.
 UiS(base)
@@ -108,6 +141,36 @@ UiBigBlockW()
 UiBigBlockH()
 {
     return UiPadSize() + UiBigLabelH()
+}
+
+; ---- Fonts ---------------------------------------------------------------------------
+; Point size at the current scale, as a whole number of points (never below 6).
+UiFont(points)
+{
+    global UiScalePercent
+
+    return Max(6, Round(points * UiScalePercent / 100))
+}
+
+; ---- Mini palette (small tiles, names, titles) --------------------------------------
+; One object per scale (rebuilt only when the scale changes).
+UiMini()
+{
+    global UiScalePercent
+    static cachedScale := 0, cached := ""
+
+    if (cachedScale != UiScalePercent) {
+        tile := UiS(20)
+        stepX := UiS(22)
+        clusterH := UiS(66)
+        cached := {tile: tile, stepX: stepX, gap: stepX - tile, stepY: UiS(24), nameMinW: UiS(56)
+            , labelGap: UiS(4), groupGap: UiS(6), clusterGap: UiS(4), clusterH: clusterH
+            , rowStep: clusterH + UiS(6), nameY: UiS(26), nameH: UiS(20), titleH: UiS(20)
+            , titleGap: UiS(2), categorySpacing: UiS(10), vClusterGap: UiS(6), colMin: UiS(30)
+            , padGap: UiS(6), underlineH: UiS(3), tileBelow: UiS(6), globalRaise: UiS(3)}
+        cachedScale := UiScalePercent
+    }
+    return cached
 }
 
 ; ---- Dot (see DotWindow.ahk) ----------------------------------------------------------

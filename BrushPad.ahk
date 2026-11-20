@@ -1308,7 +1308,7 @@ SaveStickyPresetsNow()
     global StickyTileX, StickyTileY, StickyTileAnchorMon, GlobalColor
     global ActiveStickyByBrush
     global StickyDisplayMode, MiniStickyLayout, BigStickyLayout, BigStickyX, BigStickyY
-    global BigStickyAnchorMon
+    global BigStickyAnchorMon, UiScalePercent
     global GlobalWater, GlobalOpacity
     global BigStickyAutoSaveActiveColor
 	global StickyBackgroundMode, StickyBackgroundHex
@@ -1356,6 +1356,7 @@ SaveStickyPresetsNow()
             , "StickyDisplay", "AutoSaveActiveColor")
         IniWriteChanged(StickyBackgroundMode, StickyPresetsFile, "StickyDisplay", "Background")
         IniWriteChanged(StickyBackgroundHex, StickyPresetsFile, "StickyDisplay", "BackgroundHex")
+        IniWriteChanged(UiScalePercent, StickyPresetsFile, "StickyDisplay", "Scale")
         IniWriteChanged(BannerOnColorPanel ? "1" : "0", StickyPresetsFile, "StickyDisplay", "BannerOnColorPanel")
         IniWriteChanged(BannerOnMixingPalette ? "1" : "0", StickyPresetsFile, "StickyDisplay", "BannerOnMixingPalette")
         IniWriteChanged(BannerOnWaterOpacityPad ? "1" : "0", StickyPresetsFile, "StickyDisplay", "BannerOnWaterOpacityPad")
@@ -1680,6 +1681,7 @@ ShowStickyModesGui(*)
     if (IsObject(StickyModesGui)) {
         try {
             StickyModesGui.Show()
+            BringStickyModesToFront()
             return
         }
         StickyModesGui := ""
@@ -1710,21 +1712,44 @@ ShowStickyModesGui(*)
     g.Add("Text", "x24 y278 w60", "Hex")
     edHex := g.Add("Edit", "x90 y274 w80 Limit7", "FFFFFF")
 
+    ; ---- UI scale, shared by Big and Mini ----
+    g.Add("GroupBox", "x10 y322 w240 h58", "UI Scale")
+    g.Add("Text", "x24 y350 w60", "Scale")
+    ddScale := g.Add("DropDownList", "x90 y346 w140", UiScaleChoices())
+
     rMini.OnEvent("Click", (*) => SetStickyDisplayMode("Mini"))
     rBig.OnEvent("Click", (*) => SetStickyDisplayMode("Big"))
     ddMini.OnEvent("Change", (ctrl, *) => SetStickyLayout("Mini", ctrl.Text))
     ddBig.OnEvent("Change", (ctrl, *) => SetStickyLayout("Big", ctrl.Text))
     ddBg.OnEvent("Change", (ctrl, *) => SetStickyBackground(ctrl.Text))
     edHex.OnEvent("Change", OnStickyBackgroundHexChange)
+    ddScale.OnEvent("Change", OnUiScaleChange)
     cbAuto.OnEvent("Click", ToggleBigStickyAutoSaveActiveColor)
     g.OnEvent("Close", CloseStickyModesGui)
     g.OnEvent("Escape", CloseStickyModesGui)
 
     StickyModesGui := g
     StickyModesCtrls := {mini: rMini, big: rBig, ddMini: ddMini, ddBig: ddBig
-        , ddBg: ddBg, edHex: edHex, auto: cbAuto}
+        , ddBg: ddBg, edHex: edHex, auto: cbAuto, ddScale: ddScale}
     RefreshStickyModesGui()
     g.Show("AutoSize")
+    BringStickyModesToFront()
+}
+
+; The window is always-on-top, but the Sticky pads, dots and tiles are topmost windows too and
+; Rebelle can take the foreground: put the dialog back on top of all of them and activate it.
+BringStickyModesToFront()
+{
+    global StickyModesGui
+
+    if (!IsObject(StickyModesGui))
+        return
+    try {
+        hwnd := StickyModesGui.Hwnd
+        DllCall("user32\SetWindowPos", "Ptr", hwnd, "Ptr", -1
+            , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x43)     ; TOPMOST, no move/size, show
+        WinActivate("ahk_id " . hwnd)
+    }
 }
 
 CloseStickyModesGui(*)
@@ -1742,7 +1767,7 @@ RefreshStickyModesGui()
 {
     global StickyModesGui, StickyModesCtrls, StickyDisplayMode
     global MiniStickyLayout, BigStickyLayout, BigStickyAutoSaveActiveColor
-	global StickyBackgroundMode, StickyBackgroundHex
+	global StickyBackgroundMode, StickyBackgroundHex, UiScalePercent
 
     if (!IsObject(StickyModesGui) || !IsObject(StickyModesCtrls))
         return
@@ -1753,6 +1778,7 @@ RefreshStickyModesGui()
         c.ddMini.Choose(MiniStickyLayout)
         c.ddBig.Choose(BigStickyLayout = "Auto" ? "Automatic" : BigStickyLayout)
         c.auto.Value := BigStickyAutoSaveActiveColor ? 1 : 0
+        c.ddScale.Choose(UiScalePercent . " %")
 		c.ddBg.Choose(StickyBackgroundMode)
         if (c.edHex.Value != StickyBackgroundHex)
             c.edHex.Value := StickyBackgroundHex
@@ -3956,7 +3982,7 @@ SetBigStickyOrdinalStyle(key, ctrl, isActive)
     if (BigStickyOrdinalStyle.Has(key) && BigStickyOrdinalStyle[key] = state)
         return
     BigStickyOrdinalStyle[key] := state
-    ctrl.SetFont(isActive ? "s9 Bold cFFFFFF" : "s9 Bold c303030", "Segoe UI")
+    ctrl.SetFont(Format("s{} Bold c{}", UiFont(9), isActive ? "FFFFFF" : "303030"), "Segoe UI")
     ctrl.Opt("Background" . (isActive ? "303030" : "E8E8E8"))
     ctrl.Redraw()
 }
@@ -3998,6 +4024,101 @@ OnStickyBackgroundHexChange(ctrl, *)
     value := RegExReplace(StrUpper(Trim(ctrl.Value)), "^(#|0X)")
     if RegExMatch(value, "^[0-9A-F]{6}$")      ; apply only a complete value
         SetStickyBackground("Hex", value)
+}
+
+; ---- UI scale ----------------------------------------------------------------------
+OnUiScaleChange(ctrl, *)
+{
+    if !RegExMatch(ctrl.Text, "\d+", &m)
+        return
+    if (!ApplyUiScale(Integer(m[0]))) {
+        ShowOSD("The scale cannot change while a pad is being dragged.", 2500)
+        RefreshStickyModesGui()                       ; put the list back on the current scale
+    }
+}
+
+; Changes the scale of the Sticky interface while the script runs: every window built at the old
+; size (pads, dots, command strips, Mini palette) is destroyed, the sizes are recomputed and the
+; normal refresh rebuilds everything. Returns false when it cannot be done right now.
+ApplyUiScale(percent)
+{
+    global UiScalePercent, MiniPadSize, MiniPadSurface, MiniPadCmdGui, MiniPadCmdSurface
+    global MiniPadCmdRect, MiniPadRenderCache, PureColor, AppliedColor, LastDotSyncKey
+    global BigStickyWindows, BigStickyHwndKeys, BigStickyDots, BigStickyPositions
+    global BigStickyCommandGui, BigStickyCommandHwnd, BigStickyCommandSurface
+    global BigStickyLabelGui, BigStickyLabels, BigStickyOrdinalStyle
+    global BigStickyCategoryLabelControls, BigStickyOrdinalLabelControls, BigStickyBrushLabelControls
+    global XYGestureActive
+
+    percent := UiClampScale(percent)
+    if (percent = UiScalePercent)
+        return true
+    if (XYGestureActive || IsBigStickyGestureActive())
+        return false
+
+    wasCritical := A_IsCritical
+    Critical "On"
+    try {
+        DestroyStickyTileGui()                        ; Mini palette; also hides the Mini pad
+        HideBigStickyGroup()                          ; also resets the hover tooltips
+
+        for key, surface in BigStickyWindows
+            DestroyBigStickySurface(surface)
+        BigStickyWindows.Clear()
+        BigStickyHwndKeys.Clear()
+        for key, dot in BigStickyDots {
+            dotHwnd := 0
+            try dotHwnd := dot.gui.Hwnd
+            try dot.gui.Hide()
+            try dot.gui.Destroy()
+            if (dotHwnd && DllCall("user32\IsWindow", "Ptr", dotHwnd, "Int"))
+                DllCall("user32\DestroyWindow", "Ptr", dotHwnd, "Int")
+        }
+        BigStickyDots.Clear()
+        BigStickyPositions.Clear()
+        if (IsObject(BigStickyLabelGui))              ; its font and controls were built at the old scale
+            try BigStickyLabelGui.Destroy()
+        BigStickyLabelGui := ""
+        BigStickyLabels.Clear()
+        BigStickyOrdinalStyle.Clear()
+        BigStickyCategoryLabelControls.Clear()
+        BigStickyOrdinalLabelControls.Clear()
+        BigStickyBrushLabelControls.Clear()
+
+        DestroyStickyCmdStrip(BigStickyCommandGui, BigStickyCommandSurface)
+        BigStickyCommandGui := "", BigStickyCommandSurface := "", BigStickyCommandHwnd := 0
+        DestroyStickyCmdStrip(MiniPadCmdGui, MiniPadCmdSurface)
+        MiniPadCmdGui := "", MiniPadCmdSurface := ""
+        MiniPadCmdRect := {l: 0, t: 0, r: 0, b: 0}
+
+        if (IsObject(MiniPadSurface))
+            DestroyBigStickySurface(MiniPadSurface)
+        MiniPadSurface := ""
+        MiniPadRenderCache := Map()
+
+        UiSetScale(percent)
+        MiniPadSize := UiPadSize()
+        ApplyDotMetrics()
+        if (PureColor != "" && AppliedColor != "")
+            CreateDotGui(PureColor, AppliedColor)     ; same colors, new size
+        LastDotSyncKey := ""
+    } finally {
+        Critical wasCritical
+    }
+
+    SaveStickyPresets()
+    RefreshStickyTileRow()
+    RefreshStickyModesGui()
+    BringStickyModesToFront()                         ; the rebuilt pads are topmost windows too
+    return true
+}
+
+DestroyStickyCmdStrip(strip, surface)
+{
+    if (IsObject(surface))
+        DestroyBigStickySurface(surface)
+    else if (IsObject(strip))
+        try strip.Destroy()
 }
 
 
@@ -4974,7 +5095,7 @@ RefreshBigStickyGroupCore()
         BigStickyLabelGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
         BigStickyLabelGui.MarginX := 0, BigStickyLabelGui.MarginY := 0
         BigStickyLabelGui.BackColor := "FF00FF"
-        BigStickyLabelGui.SetFont("s9 Bold", "Segoe UI")
+        BigStickyLabelGui.SetFont(Format("s{} Bold", UiFont(9)), "Segoe UI")
         WinSetTransColor("FF00FF", BigStickyLabelGui.Hwnd)
     }
 
@@ -5035,7 +5156,7 @@ RefreshBigStickyGroupCore()
             ctrl := BigStickyLabelGui.Add("Text"
                 , "x0 y0 w1 h1 Hidden Center +0x200 +0x100 +0x4000 +0x80 cFFFFFF Background454545"
                 , position.text)
-            ctrl.SetFont("s8 Norm cFFFFFF", "Segoe UI")
+            ctrl.SetFont(Format("s{} Norm cFFFFFF", UiFont(8)), "Segoe UI")
             BigStickyBrushLabelControls[key] := ctrl
         }
         ctrl := BigStickyBrushLabelControls[key]
@@ -5081,13 +5202,13 @@ RefreshBigStickyGroupCore()
         if (entry.label != "") {
             activeOrdinals[entry.key] := true
             if !BigStickyOrdinalLabelControls.Has(entry.key) {
-                ctrl := BigStickyLabelGui.Add("Text", "x0 y0 w22 h18 Hidden Center +0x200 c303030 BackgroundE8E8E8"
+                ctrl := BigStickyLabelGui.Add("Text", Format("x0 y0 w{} h{} Hidden Center +0x200 c303030 BackgroundE8E8E8", UiS(22), UiS(18))
                     , entry.label)
                 BigStickyOrdinalLabelControls[entry.key] := ctrl
             }
             ctrl := BigStickyOrdinalLabelControls[entry.key]
             ctrl.Text := entry.label
-            ctrl.Move(pos.x + 4, pos.y + 3, 22, 18)
+            ctrl.Move(pos.x + UiS(4), pos.y + UiS(3), UiS(22), UiS(18))
             ctrl.Opt("-Hidden")
             BigStickyLabels[ctrl.Hwnd] := entry.key
 			SetBigStickyOrdinalStyle(entry.key, ctrl, entry.key = ActiveStickyKey)
@@ -5302,18 +5423,19 @@ RefreshStickyTileRow()
         StickyTileY := mon.t + relativeY
     }
 
-    tileSize := 20
+    ui := UiMini()
+    tileSize := ui.tile
     maxWidth := mon.r - mon.l
     monH := mon.b - mon.t
     categoryLabelWidths := Map()
-    labelGap := 4
-    groupGap := 6
-    clusterGap := 4
-    clusterH := 66                  ; name band + 2 Sticky rows (underline included)
-    rowStep := clusterH + 6
-    nameY := 26
+    labelGap := ui.labelGap
+    groupGap := ui.groupGap
+    clusterGap := ui.clusterGap
+    clusterH := ui.clusterH         ; name band + 2 Sticky rows (underline included)
+    rowStep := ui.rowStep
+    nameY := ui.nameY
     brushNameY := 0
-    nameH := 20
+    nameH := ui.nameH
     groups := Map()
     for entry in entries {
         if (!groups.Has(entry.category))
@@ -5349,7 +5471,7 @@ RefreshStickyTileRow()
     ; Horizontal layout, above it in Vertical layout.
     padBlockW := UiStripW() + MiniPadSize
     padBlockH := MiniPadSize + 2
-    padGap := 6
+    padGap := ui.padGap
     padOffX := 0, padOffY := 0
     contentShiftX := 0, padShiftX := 0
     if (layout = "Vertical")
@@ -5361,12 +5483,12 @@ RefreshStickyTileRow()
     if (layout = "Vertical") {
         ; Categories one under the other: title centered on the column, then the clusters.
         ; Global: its sticky sits right under its title.
-        titleH := 20
-        titleGap := 2
-        categorySpacing := 10
-        verticalClusterGap := 6
+        titleH := ui.titleH
+        titleGap := ui.titleGap
+        categorySpacing := ui.categorySpacing
+        verticalClusterGap := ui.vClusterGap
         categoryClusters := Map()
-        colWidth := 30
+        colWidth := ui.colMin
         for category in orderedCategories {
             colWidth := Max(colWidth, categoryLabelWidths[category])
             categoryClusters[category] := BuildMiniStickyClusters(groups[category], nameY, 8, nameH, true)
@@ -5379,7 +5501,7 @@ RefreshStickyTileRow()
             isGlobal := (category = "Global")
             needLabel := true
             for cluster in categoryClusters[category] {
-                blockH := (isGlobal ? tileSize + 6 : cluster.h + verticalClusterGap)
+                blockH := (isGlobal ? tileSize + ui.tileBelow : cluster.h + verticalClusterGap)
                     + (needLabel ? titleH + titleGap : 0)
                 if (y > 0 && y + blockH > monH - padOffY) {
                     x += colWidth + groupGap
@@ -5398,8 +5520,8 @@ RefreshStickyTileRow()
                     for t in cluster.tiles
                         tilePositions.Push({entry: t.entry, x: x + (colWidth - tileSize) // 2, y: y
                             , indicatorAboveName: false})
-                    paletteH := Max(paletteH, y + tileSize + 6)
-                    y += tileSize + 6
+                    paletteH := Max(paletteH, y + tileSize + ui.tileBelow)
+                    y += tileSize + ui.tileBelow
                 } else {
                     clusterX := x + (colWidth - cluster.w) // 2      ; centered like the title
                     for t in cluster.tiles
@@ -5522,10 +5644,10 @@ RefreshStickyTileRow()
         palette := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
         transparentColor := GetStickyTileTransparentColor(entries)
         palette.BackColor := transparentColor
-        palette.SetFont("s9 Bold", "Segoe UI")
+        palette.SetFont(Format("s{} Bold", UiFont(9)), "Segoe UI")
         for label in labelPositions {
-            labelCtrl := palette.Add("Text", Format("x{} y{} w{} h20 Center +0x200 +0x100 c{} Background{}"
-                , label.x, label.y, label.w, label.foreground, label.background), label.text)
+            labelCtrl := palette.Add("Text", Format("x{} y{} w{} h{} Center +0x200 +0x100 c{} Background{}"
+                , label.x, label.y, label.w, ui.titleH, label.foreground, label.background), label.text)
             StickyLabelControls[labelCtrl.Hwnd] := true
         }
         for position in tilePositions {
@@ -5541,11 +5663,11 @@ RefreshStickyTileRow()
             nameCtrl := palette.Add("Text", Format("x{} y{} w{} h{} Center +0x200 +0x4000 +0x80 +0x100 cFFFFFF BackgroundTrans"
                 , nm.x, nm.y, nm.w, nameH), nm.text)
             ;nameCtrl.SetFont("s8 Norm", "Segoe UI")
-			nameCtrl.SetFont("s8 Norm q3", "Segoe UI")
+			nameCtrl.SetFont(Format("s{} Norm q3", UiFont(8)), "Segoe UI")
             StickyLabelControls[nameCtrl.Hwnd] := nm.key   ; the brush name also gives the tooltip
         }
-        StickyUnderlineTop := palette.Add("Text", Format("x0 y0 w{} h3 BackgroundFFFFFF Hidden", tileSize))
-        StickyUnderlineBottom := palette.Add("Text", Format("x0 y0 w{} h3 Background454545 Hidden", tileSize))
+        StickyUnderlineTop := palette.Add("Text", Format("x0 y0 w{} h{} BackgroundFFFFFF Hidden", tileSize, ui.underlineH))
+        StickyUnderlineBottom := palette.Add("Text", Format("x0 y0 w{} h{} Background454545 Hidden", tileSize, ui.underlineH))
         StickyUnderlineShownKey := ""
         WinSetTransColor(transparentColor, palette.Hwnd)
         StickyTileGui := palette
@@ -5593,7 +5715,8 @@ BuildMiniStickyClusters(categoryEntries, nameY, perCluster := 8, tilesTopY := 14
     ; Up to 8 stickys: 4 on the first row then the rest below. Beyond 8: top row = ceil(n/2), bottom row = the rest.
     ; perCluster splits a brush into several clusters (Vertical layout: 8; Horizontal: no split).
     global StickyGlobalTileKey
-    stepX := 22, minNameW := 56
+    ui := UiMini()
+    stepX := ui.stepX, minNameW := ui.nameMinW
     brushGroups := Map(), brushOrder := []
     for entry in categoryEntries {
         brushKey := entry.HasOwnProp("brushKey") ? entry.brushKey : entry.key
@@ -5614,13 +5737,13 @@ BuildMiniStickyClusters(categoryEntries, nameY, perCluster := 8, tilesTopY := 14
             botCount := count - topCount
             name := (first = 1 && list[1].HasOwnProp("brushName")) ? list[1].brushName : ""
             clusterTopY := (compactUnnamed && name = "") ? 0 : tilesTopY
-            clusterBottomY := clusterTopY + 24
-            w := topCount * stepX - 2
+            clusterBottomY := clusterTopY + ui.stepY
+            w := topCount * stepX - ui.gap
             if (name != "")
                 w := Max(w, minNameW)
-            clusterH := Max(name != "" ? 20 : 0, clusterTopY + 20)
+            clusterH := Max(name != "" ? ui.nameH : 0, clusterTopY + ui.tile)
             if (botCount > 0)
-                clusterH := Max(clusterH, clusterBottomY + 20)
+                clusterH := Max(clusterH, clusterBottomY + ui.tile)
             tiles := []
             Loop count {
                 i := A_Index
@@ -5635,8 +5758,8 @@ BuildMiniStickyClusters(categoryEntries, nameY, perCluster := 8, tilesTopY := 14
                 }
                 entry := list[first + i - 1]
                 if (entry.key = StickyGlobalTileKey)
-                    ty := nameY - 3
-                rowW := rowCount * stepX - 2
+                    ty := nameY - ui.globalRaise
+                rowW := rowCount * stepX - ui.gap
                 tiles.Push({entry: entry, x: (w - rowW) // 2 + (idx - 1) * stepX, y: ty
                     , indicatorAboveName: false})
             }
@@ -5708,15 +5831,16 @@ UpdateStickyUnderline()
 
     if (!IsObject(StickyUnderlineTop) || !IsObject(StickyUnderlineBottom))
         return
+    ui := UiMini()
 
     if (ActiveStickyKey != "" && StickyTilePositions.Has(ActiveStickyKey)) {
         pos := StickyTilePositions[ActiveStickyKey]
         if (pos.indicatorAboveName) {
-            StickyUnderlineTop.Move(pos.x, pos.y - 6)
-            StickyUnderlineBottom.Move(pos.x, pos.y - 3)
+            StickyUnderlineTop.Move(pos.x, pos.y - 2 * ui.underlineH)
+            StickyUnderlineBottom.Move(pos.x, pos.y - ui.underlineH)
         } else {
-            StickyUnderlineTop.Move(pos.x, pos.y + 20)
-            StickyUnderlineBottom.Move(pos.x, pos.y + 23)
+            StickyUnderlineTop.Move(pos.x, pos.y + ui.tile)
+            StickyUnderlineBottom.Move(pos.x, pos.y + ui.tile + ui.underlineH)
         }
         StickyUnderlineTop.Visible := true
         StickyUnderlineBottom.Visible := true
@@ -5742,9 +5866,11 @@ GetStickyTileCategoryStyle(category)
 
 MeasureStickyCategoryLabelWidth(text)
 {
+    global UiScalePercent
     static widthCache := Map()
-    if (widthCache.Has(text))
-        return widthCache[text]
+    cacheKey := text . "|" . UiScalePercent
+    if (widthCache.Has(cacheKey))
+        return widthCache[cacheKey]
 
     screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
     if (!screenDC)
@@ -5756,7 +5882,7 @@ MeasureStickyCategoryLabelWidth(text)
         dpiY := DllCall("gdi32\GetDeviceCaps", "Ptr", screenDC, "Int", 90, "Int")
         if (dpiY <= 0)
             throw Error("Could not read the display DPI for Sticky category labels.")
-        fontHeight := -DllCall("Kernel32\MulDiv", "Int", 9, "Int", dpiY, "Int", 72, "Int")
+        fontHeight := -DllCall("Kernel32\MulDiv", "Int", UiFont(9), "Int", dpiY, "Int", 72, "Int")
         font := DllCall("gdi32\CreateFontW", "Int", fontHeight, "Int", 0, "Int", 0, "Int", 0
             , "Int", 700, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 1, "UInt", 0
             , "UInt", 0, "UInt", 5, "UInt", 0, "Str", "Segoe UI", "Ptr")
@@ -5770,8 +5896,8 @@ MeasureStickyCategoryLabelWidth(text)
         if (!DllCall("gdi32\GetTextExtentPoint32W", "Ptr", screenDC, "Str", text
             , "Int", StrLen(text), "Ptr", size, "Int"))
             throw Error("Could not measure the Sticky category label text.")
-        width := Max(30, NumGet(size, 0, "Int") + 8)
-        widthCache[text] := width
+        width := Max(UiS(30), NumGet(size, 0, "Int") + UiS(8))
+        widthCache[cacheKey] := width
         return width
     } finally {
         if (oldFont)
