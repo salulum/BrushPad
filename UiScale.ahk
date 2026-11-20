@@ -101,11 +101,13 @@ UiStripH()
 }
 
 ; Bottom edge of the Add / Edit / Delete zones (Spread takes the rest): 31, 62, 91 of 102.
-UiStripZoneEnd(index)
+UiStripZoneEnd(index, height := 0)
 {
     static baseEnds := [31, 62, 91]
 
-    return Round(UiStripH() * baseEnds[index] / 102)
+    if (!height)
+        height := UiStripH()
+    return Round(height * baseEnds[index] / 102)
 }
 
 ; Vertical center of each command zone, used to anchor its tooltip: 15, 46, 76, 96 of 102.

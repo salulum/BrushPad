@@ -507,24 +507,31 @@ PushXYPadSurface(surface, tint, bg, newTint := "")
 
 ; =====================================================================
 ; Command strip (add / edit / delete / spread) drawn from cmd-sticky-mini.svg
-; The SVG must be exported with FLATTENED transforms: only <path> (M L H V C Z, absolute),
+; A second file, cmd-sticky-mini-alt.svg, holds the SAME strip with every button in its second
+; state (same viewBox, same coordinates, only the colors differ). Both are rendered once per
+; scale; each of the 4 horizontal zones of the strip then shows the normal or the alternative
+; picture (ComposeCmdStripSurface), so any button can switch state at almost no cost.
+; Each SVG must be exported with FLATTENED transforms: only <path> (M L H V C Z, absolute),
 ; <circle> and <rect> with a plain fill ("fill:rgb(r,g,b)" or "fill:#rrggbb", optional
 ; "fill-opacity"). Elements are drawn in document order, scaled from the viewBox to the
 ; strip size, with alpha (layered window, like the pads).
 ; =====================================================================
 
 global CmdStripSvgFile := A_ScriptDir . "\cmd-sticky-mini.svg"
-global CmdStripSvgData := ""
+global CmdStripAltSvgFile := A_ScriptDir . "\cmd-sticky-mini-alt.svg"
+global CmdStripSvgCache := Map()                  ; parsed files, by path
 
 ; Reads and parses the SVG once. Throws an Error with a readable message when the file is
 ; not usable (the caller then keeps the PNG strip).
-GetCmdStripSvgData()
+GetCmdStripSvgData(file := "")
 {
-    global CmdStripSvgFile, CmdStripSvgData
+    global CmdStripSvgFile, CmdStripSvgCache
 
-    if (IsObject(CmdStripSvgData))
-        return CmdStripSvgData
-    text := FileRead(CmdStripSvgFile, "UTF-8")
+    if (file = "")
+        file := CmdStripSvgFile
+    if (CmdStripSvgCache.Has(file))
+        return CmdStripSvgCache[file]
+    text := FileRead(file, "UTF-8")
     if RegExMatch(text, "i)\btransform\s*=")
         throw Error("The SVG still contains a transform: export it with flattened transforms.")
     if !RegExMatch(text, 'i)<svg\b[^>]*\bviewBox\s*=\s*"\s*(\S+)[\s,]+(\S+)[\s,]+(\S+)[\s,]+(\S+)\s*"', &vb)
@@ -565,8 +572,9 @@ GetCmdStripSvgData()
     }
     if (!elements.Length)
         throw Error("The SVG has no drawable element.")
-    CmdStripSvgData := {w: Number(vb[3]), h: Number(vb[4]), elements: elements}
-    return CmdStripSvgData
+    data := {w: Number(vb[3]), h: Number(vb[4]), elements: elements}
+    CmdStripSvgCache[file] := data
+    return data
 }
 
 GetSvgAttr(attrs, name)
@@ -639,10 +647,14 @@ ParseSvgPathOps(d)
 }
 
 ; Layered window + 32-bit alpha bitmap of w x h pixels, hidden. Same recipe as the pads;
-; DestroyBigStickySurface() releases it.
+; DestroyBigStickySurface() releases it. The normal strip (and the alternative one, when its file
+; exists and is usable) are rendered once into plain memory buffers; the window bitmap is composed
+; from them. surface.altError holds the reason when the alternative file had to be ignored.
 CreateCmdStripSurface(x, y, w, h)
 {
-    GetCmdStripSvgData()                              ; fail early, before any window exists
+    global CmdStripAltSvgFile
+
+    baseData := GetCmdStripSvgData()                  ; fail early, before any window exists
     g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
     g.MarginX := 0, g.MarginY := 0
     g.Show(Format("Hide x{} y{} w{} h{}", x, y, w, h))
@@ -664,9 +676,25 @@ CreateCmdStripSurface(x, y, w, h)
     dc := DllCall("gdi32\CreateCompatibleDC", "Ptr", 0, "Ptr")
     oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
     surface := {key: "__cmd_strip__", gui: g, hwnd: g.Hwnd, dc: dc, bitmap: bitmap
-        , oldBitmap: oldBitmap, bits: bits, x: x, y: y, w: w, h: h}
+        , oldBitmap: oldBitmap, bits: bits, x: x, y: y, w: w, h: h
+        , normal: "", alt: "", altKey: "", altError: ""}
     try {
-        RenderCmdStripSurface(surface)
+        surface.normal := Buffer(w * h * 4, 0)
+        RenderCmdStripBits(surface.normal.Ptr, w, h, baseData)
+        if FileExist(CmdStripAltSvgFile) {
+            try {
+                altData := GetCmdStripSvgData(CmdStripAltSvgFile)
+                if (altData.w != baseData.w || altData.h != baseData.h)
+                    throw Error("its viewBox is not the same as the normal strip")
+                alt := Buffer(w * h * 4, 0)
+                RenderCmdStripBits(alt.Ptr, w, h, altData)
+                surface.alt := alt
+            } catch as err {
+                surface.alt := ""
+                surface.altError := err.Message
+            }
+        }
+        ComposeCmdStripSurface(surface, [false, false, false, false])
     } catch as err {
         DestroyBigStickySurface(surface)
         throw err
@@ -674,14 +702,42 @@ CreateCmdStripSurface(x, y, w, h)
     return surface
 }
 
-RenderCmdStripSurface(surface)
+; altZones: 4 booleans (add, edit, delete, spread), true = that zone shows the alternative strip.
+; Copies each zone's rows from the normal or alternative picture into the window bitmap. Returns
+; true when the picture changed (the caller then calls PushCmdStripSurface).
+ComposeCmdStripSurface(surface, altZones)
+{
+    key := ""
+    for flag in altZones
+        key .= flag ? "1" : "0"
+    if (!IsObject(surface.alt))
+        key := "0000"                                 ; no usable alternative strip
+    if (key = surface.altKey)
+        return false
+
+    h := surface.h
+    stride := surface.w * 4
+    ends := [0, UiStripZoneEnd(1, h), UiStripZoneEnd(2, h), UiStripZoneEnd(3, h), h]
+    Loop 4 {
+        y0 := ends[A_Index]
+        y1 := ends[A_Index + 1]
+        if (y1 <= y0)
+            continue
+        source := (SubStr(key, A_Index, 1) = "1") ? surface.alt : surface.normal
+        DllCall("kernel32\RtlMoveMemory", "Ptr", surface.bits + y0 * stride
+            , "Ptr", source.Ptr + y0 * stride, "UPtr", (y1 - y0) * stride)
+    }
+    surface.altKey := key
+    return true
+}
+
+; Renders one parsed strip SVG into a w x h block of 32-bit premultiplied-alpha pixels.
+RenderCmdStripBits(bits, w, h, data)
 {
     EnsurePadGdipStarted()
-    data := GetCmdStripSvgData()
-    w := surface.w, h := surface.h
     bitmap := 0, graphics := 0, brush := 0
     EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h
-        , "Int", w * 4, "Int", 0x000E200B, "Ptr", surface.bits, "Ptr*", &bitmap, "UInt")
+        , "Int", w * 4, "Int", 0x000E200B, "Ptr", bits, "Ptr*", &bitmap, "UInt")
         , "wrap the command strip bitmap")
     try {
         EnsurePadGdipStatus(DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bitmap

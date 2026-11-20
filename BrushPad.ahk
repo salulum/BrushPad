@@ -1013,6 +1013,7 @@ HandleStickySpreadClick()
 
     SpreadStickyColorEnabled := !SpreadStickyColorEnabled
     ShowOSD("Spread Sticky Color: " . (SpreadStickyColorEnabled ? "ON" : "OFF"), 2500)
+    RefreshStickyCmdStrips()
 }
 
 StoreStickyBrush(brush, color, groupName, fullName := "", location := "", stickyId := ""
@@ -4276,18 +4277,44 @@ HideBigStickyDragGuard()
 CreateStickyCmdStrip(x, y)
 {
     global CmdStripSvgFile
-    static warned := false
+    static warned := false, warnedAlt := false
 
     if !FileExist(CmdStripSvgFile)
         return ""
     try {
-        return CreateCmdStripSurface(x, y, UiStripW(), UiStripH())
+        strip := CreateCmdStripSurface(x, y, UiStripW(), UiStripH())
+        if (strip.altError != "" && !warnedAlt) {
+            warnedAlt := true
+            ShowOSD("cmd-sticky-mini-alt.svg ignored:`n" . strip.altError, 4500)
+        }
+        return strip
     } catch as err {
         if (!warned) {
             warned := true
             ShowOSD("Command strip SVG unavailable (the PNG is used):`n" . err.Message, 4500)
         }
         return ""
+    }
+}
+
+; Zones of the command strip (add, edit, delete, spread) that show the alternative picture.
+; Spread: ON. The first three stay normal until their availability is wired in.
+GetStickyCmdAltZones()
+{
+    global SpreadStickyColorEnabled
+
+    return [false, false, false, SpreadStickyColorEnabled ? true : false]
+}
+
+; Redraws the visible command strips after a state change.
+RefreshStickyCmdStrips()
+{
+    global BigStickyCommandSurface, MiniPadCmdSurface
+
+    zones := GetStickyCmdAltZones()
+    for surface in [BigStickyCommandSurface, MiniPadCmdSurface] {
+        if (IsObject(surface) && ComposeCmdStripSurface(surface, zones))
+            PushCmdStripSurface(surface)
     }
 }
 
@@ -4320,6 +4347,7 @@ ShowBigStickyCommand()
     if (IsObject(BigStickyCommandSurface)) {
         BigStickyCommandSurface.x := x
         BigStickyCommandSurface.y := y
+        ComposeCmdStripSurface(BigStickyCommandSurface, GetStickyCmdAltZones())
         PushCmdStripSurface(BigStickyCommandSurface)
         BigStickyCommandGui.Show("NoActivate")
     } else {
@@ -7779,6 +7807,7 @@ ShowMiniPad(x, y)
             if (IsObject(MiniPadCmdSurface)) {
                 MiniPadCmdSurface.x := x
                 MiniPadCmdSurface.y := y
+                ComposeCmdStripSurface(MiniPadCmdSurface, GetStickyCmdAltZones())
                 PushCmdStripSurface(MiniPadCmdSurface)
                 MiniPadCmdGui.Show("NoActivate")
             } else {
