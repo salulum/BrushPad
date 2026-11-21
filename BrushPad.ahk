@@ -249,6 +249,7 @@ global BigStickyPreviewColors := Map()
 global BigStickyAutoSaveActiveColor := false
 global StickyBackgroundMode := "Transparent"
 global StickyBackgroundHex := "FFFFFF"
+global StickyAllowedCategories := Map()   ; categories that accept a NEW Sticky (normalized, see NormalizeStickyCategory)
 global BigStickyCommandGui := ""
 global BigStickyCommandSurface := ""        ; alpha surface of the SVG command strip ("" = PNG fallback)
 global BigStickyCommandHwnd := 0
@@ -302,6 +303,8 @@ global LastDotSyncKey := ""
 global StickyPresetsDirty := false
 global StickyIniWritten := Map()
 global CachedBrushInfo := ""
+global BrushReadFailed := false           ; the last periodic read of the current brush found none (tool without brush)
+global LastCmdBrushKnown := ""            ; last "brush known" state the command strip was refreshed for
 global CachedBrushHwnd := 0
 global CachedBrushPanelHwnd := 0
 global LastBrushCheck := 0
@@ -331,6 +334,7 @@ global CategoryShortcuts := Map("watercolor", "+w", "ink", "+i", "favorite", "+b
 global FavoritesTargetGroup := "Sticky"
 
 LoadStickyPresets()
+LoadStickyAllowedCategories()
 OnExit((*) => FlushStickyPresets())   ; write pending presets on exit/reload
 
 ; Initialize color dot
@@ -1115,6 +1119,49 @@ FindActiveStickyForBrush(brushKey)
     return ids[1]
 }
 
+; ---- Categories that accept a new Sticky ---------------------------------------------------------
+; White list in the settings file ([StickyDisplay] AllowedCategories=Oil,ExpressOil,...). It is written
+; with the default value when missing, so it can be edited there. Only the creation of a Sticky (Add)
+; is concerned: existing Stickies stay usable whatever their category.
+LoadStickyAllowedCategories()
+{
+    global StickyPresetsFile, StickyAllowedCategories
+    static defaults := "Oil,ExpressOil,Watercolor,Ink,Pencil,Pastel,Marker,Airbrush"
+
+    allowed := ""
+    try allowed := Trim(IniRead(StickyPresetsFile, "StickyDisplay", "AllowedCategories", ""))
+    if (allowed = "") {
+        allowed := defaults
+        try IniWrite(allowed, StickyPresetsFile, "StickyDisplay", "AllowedCategories")
+    }
+    list := Map()
+    for item in StrSplit(allowed, ",") {
+        key := NormalizeStickyCategory(item)
+        if (key != "")
+            list[key] := true
+    }
+    StickyAllowedCategories := list
+}
+
+; "AQUARELLE_PAINT_EXPRESS_OIL", "ExpressOil" and "Express Oil" all give "EXPRESSOIL".
+NormalizeStickyCategory(category)
+{
+    category := Trim(category)
+    if RegExMatch(category, "i)(?:^|_)PAINT_(.+)$", &match)
+        category := match[1]
+    return StrUpper(StrReplace(StrReplace(category, "_", ""), " ", ""))
+}
+
+; True when a new Sticky may be created for this brush (a recognized brush of an allowed category).
+IsStickyCategoryAllowed(brush)
+{
+    global StickyAllowedCategories
+
+    if (!IsObject(brush) || !brush.HasOwnProp("category"))
+        return false
+    return StickyAllowedCategories.Has(NormalizeStickyCategory(brush.category))
+}
+
 HandleStickyAction(action, brush, color)
 {
     global GlobalTileSelected
@@ -1143,6 +1190,11 @@ HandleStickyAction(action, brush, color)
         }
         SaveStickyBrushAction(brush, color, stickyId, true, "zone")
     } else {
+        if (!IsStickyCategoryAllowed(brush)) {
+            ShowOSD("No Sticky for this tool"
+                . ((IsObject(brush) && brush.HasOwnProp("category")) ? " (" . brush.category . ")" : "") . ".", 3000)
+            return
+        }
         SaveStickyBrushAction(brush, color, "", false, "zone")
     }
 }
@@ -1562,9 +1614,28 @@ StickyPickerResize(instruction, removalInstruction, headerBackground, brushHeade
 
 GetStickyPickerCategoryLabel(category)
 {
+    ; AQUARELLE_PAINT_WATERCOLOR -> "Watercolor", AQUARELLE_PAINT_EXPRESS_OIL -> "ExpressOil" (all the words
+    ; after PAINT_, so that it stays different from "Oil"). Any other id: its last word.
+    if RegExMatch(category, "i)(?:^|_)PAINT_(.+)$", &match) {
+        label := ""
+        for word in StrSplit(match[1], "_")
+            label .= StrUpper(SubStr(word, 1, 1)) . StrLower(SubStr(word, 2))
+        return label
+    }
     parts := StrSplit(category, "_")
     label := parts[parts.Length]
     return StrUpper(SubStr(label, 1, 1)) . StrLower(SubStr(label, 2))
+}
+
+; Short text of the category labels (thumbnails): only the long names are shortened.
+GetStickyCategoryShortText(label)
+{
+    normalized := StrLower(label)
+    if (normalized = "expressoil")
+        return "EOils"
+    if (normalized = "airbrush")
+        return "AirBr"
+    return label
 }
 
 InitializeTrayMenu()
@@ -4298,12 +4369,22 @@ CreateStickyCmdStrip(x, y)
 }
 
 ; Zones of the command strip (add, edit, delete, spread) that show the alternative picture.
-; Spread: ON. The first three stay normal until their availability is wired in.
+; - Edit: unavailable, i.e. the rule HandleStickyAction applies at click time (Global selected, or the
+;   current brush has no selected Sticky). It only uses what is already in memory (the brush cached by
+;   the sync timer), so it costs a few lookups. It is a hint only: the click still checks with a fresh
+;   read of the brush and never relies on this state.
+; - Spread: ON.
+; - Add: unavailable when no brush is known or its category is not in the white list.
+; - Delete: same rule as Edit.
+; "No brush known" = nothing cached, or the last periodic read found none (tool without brush).
 GetStickyCmdAltZones()
 {
-    global SpreadStickyColorEnabled
+    global SpreadStickyColorEnabled, CachedBrushInfo, BrushReadFailed
 
-    return [false, false, false, SpreadStickyColorEnabled ? true : false]
+    brush := BrushReadFailed ? "" : CachedBrushInfo
+    addUnavailable := !IsStickyCategoryAllowed(brush)
+    editUnavailable := GetStickyModeKey(brush) = ""
+    return [addUnavailable, editUnavailable, editUnavailable, SpreadStickyColorEnabled ? true : false]
 }
 
 ; Redraws the visible command strips after a state change.
@@ -5147,11 +5228,12 @@ RefreshBigStickyGroupCore()
         category := position.text
         activeCategories[category] := true
         if !BigStickyCategoryLabelControls.Has(category) {
-            ctrl := BigStickyLabelGui.Add("Text", "x0 y0 w1 h1 Hidden Center +0x200 cFFFFFF Background454545", category)
+            ctrl := BigStickyLabelGui.Add("Text", "x0 y0 w1 h1 Hidden Center +0x200 cFFFFFF Background454545"
+                , GetStickyCategoryShortText(category))
             BigStickyCategoryLabelControls[category] := ctrl
         }
         ctrl := BigStickyCategoryLabelControls[category]
-        ctrl.Text := category
+        ctrl.Text := GetStickyCategoryShortText(category)
         ctrl.Move(position.x, position.y, tileSize, labelH)
         ctrl.Opt("-Hidden")
         BigStickyLabels[ctrl.Hwnd] := position.key
@@ -5365,6 +5447,10 @@ RefreshStickyTileRow()
     global StickyTileX, StickyTileY, StickyTileAnchorMon, StickyTileSavedRelX, StickyTileSavedRelY
     global StickyGlobalTileKey, GlobalColor
     global StickyTilePositions, StickyUnderlineTop, StickyUnderlineBottom, StickyUnderlineShownKey
+
+    ; Every change of the selected Sticky / Global / brush ends here: refresh the strip buttons' state
+    ; (nothing is redrawn unless a button actually changed).
+    RefreshStickyCmdStrips()
 
     centerOnFirstShow := false
     if (StickyDisplayMode = "Big") {
@@ -5877,7 +5963,7 @@ GetStickyTileCategoryStyle(category)
         return {text: "WCo", background: "C4CBF8", foreground: "000000"}
     if (normalized = "ink")
         return {text: "Ink", background: "000000", foreground: "FFFFFF"}
-    return {text: category, background: "454545", foreground: "FFFFFF"}
+    return {text: GetStickyCategoryShortText(category), background: "454545", foreground: "FFFFFF"}
 }
 
 MeasureStickyCategoryLabelWidth(text)
@@ -5999,8 +6085,9 @@ GetBrushGroupName(brush)
 CacheCurrentBrush(brush, navHwnd, searchedAllWindows := false)
 {
     global CachedBrushInfo, CachedBrushHwnd, CachedBrushPanelHwnd
-    global LastBrushCheck, LastBrushSearch
+    global LastBrushCheck, LastBrushSearch, BrushReadFailed
 
+    BrushReadFailed := false
     CachedBrushInfo := brush
     CachedBrushHwnd := navHwnd
     CachedBrushPanelHwnd := brush.hwnd
@@ -7201,7 +7288,7 @@ SyncDotColor()
     global MiniPadSourceKey, MiniPadTintColor, MiniPadLastDotColor, MiniPadLastDotAppliedColor
     global MiniGlobalColorSampleCold
     global CachedBrushInfo, CachedBrushHwnd, CachedBrushPanelHwnd
-    global LastBrushCheck, LastBrushSearch
+    global LastBrushCheck, LastBrushSearch, BrushReadFailed, LastCmdBrushKnown
     global StickyBrushValues, ActiveStickyKey, GlobalColor
     global BigStickyPreviewColors, BigStickyAutoSaveActiveColor, SpreadExitColor, StickyDisplayMode
 
@@ -7267,12 +7354,15 @@ SyncDotColor()
             CachedBrushHwnd := hwnd
             CachedBrushPanelHwnd := 0
             LastBrushSearch := A_TickCount
+            BrushReadFailed := true
         }
     } else if (!panelCacheInvalid && A_TickCount - LastBrushCheck >= 450) {
         brush := GetCurrentBrushInfo(CachedBrushPanelHwnd, false, true)
         LastBrushCheck := A_TickCount
         if (IsObject(brush))
             CacheCurrentBrush(brush, hwnd)
+        else
+            BrushReadFailed := true     ; tool without brush: the cached one is no longer the current tool
 
         if (A_TickCount - LastBrushSearch >= 1000) {
             fullBrushInfo := GetCurrentBrushInfo(hwnd, true, true)
@@ -7283,6 +7373,12 @@ SyncDotColor()
         }
     }
     brush := CachedBrushInfo
+    ; The command strip only needs to know whether a brush is known: refresh it when that changes.
+    cmdBrushKnown := IsObject(brush) && !BrushReadFailed
+    if (cmdBrushKnown != LastCmdBrushKnown) {
+        LastCmdBrushKnown := cmdBrushKnown
+        RefreshStickyCmdStrips()
+    }
     if (PropsElementsMissing() && (LastToolId != previousToolId || A_TickCount - lastPropsRefresh >= 1000)) {
         EnsurePropsElements()
         lastPropsRefresh := A_TickCount
