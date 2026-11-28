@@ -249,6 +249,28 @@ global BigStickyOrdinalLabelControls := Map()
 global BigStickyBrushLabelControls := Map()
 global BigStickyOrdinalStyle := Map()
 global BigStickyPreviewColors := Map()
+
+; ---- Influence (Alt + drag on the split Big pad): see "Influence" further down ----
+global BigInfluenceKey := ""            ; pad whose influence gesture is running
+global BigInfluenceMemory := Map()      ; key -> {origin, influence, result}: re-influence until edited
+global BigInfluenceOrigin := ""
+global BigInfluenceColor := ""          ; B, the influence color
+global BigInfluenceMix := ""            ; the mixed color shown now
+global BigInfluenceStartX := 0
+global BigInfluenceMoved := false
+global BigInfluenceLastRate := -1
+global BigInfluenceDeadZone := 4        ; px of movement before the drag counts (a tap does nothing)
+global BigInfluenceSpan := 1.2          ; drag length for 100 %, in pad widths
+global BigInfluenceCurve := 1.7         ; > 1: finer control for the first values (1 = straight)
+global MiniInfluenceActive := false     ; the same gesture on the Mini pad
+global MiniInfluenceKey := ""
+global MiniInfluenceOrigin := ""
+global MiniInfluenceColor := ""
+global MiniInfluenceMix := ""
+global MiniInfluenceStartX := 0
+global MiniInfluenceMoved := false
+global MiniInfluenceLastRate := -1
+
 global BigStickyAutoSaveActiveColor := false
 global StickyBackgroundMode := "Transparent"
 global StickyBackgroundHex := "FFFFFF"
@@ -364,7 +386,7 @@ Watchdog()
     global XYGestureActive, PendingValid
 
     ; Prevent resetting state if a gesture is already active
-    if (XYGestureActive)
+    if (XYGestureActive || MiniInfluenceActive)
         return
 
     PendingValid := false
@@ -379,6 +401,12 @@ Watchdog()
 
     try {
         state := GetXYPositionFast(mX, mY, &pctX, &pctY)
+
+        ; Alt on the split pad = influence drag (same rule as the Big pads)
+        if (GetKeyState("Alt", "P") && (state = "zone" || state = "tolerance") && IsMiniInfluenceTarget()) {
+            BeginMiniInfluence(mX)
+            return
+        }
 
         if (state = "stickySpread") {
             HandleStickySpreadClick()
@@ -4546,6 +4574,11 @@ BigStickyMouseDown(hwnd, lParam)
     ; Shift pressed on the dot = drag with axis lock, not a modified double-click.
     if (modifier = "Shift" && IsPressOnBigStickyDot(key))
         modifier := ""
+    ; Alt on the split pad being edited = influence drag (Alt + click on ANY other pad stays the pipette)
+    if (modifier = "Alt" && BigStickyHwndKeys.Has(hwnd) && IsBigStickyInfluenceTarget(key)) {
+        BeginBigStickyInfluence(key, hwnd)
+        return
+    }
     if (modifier != "") {
         doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
         if (BigStickyLastModifiedKey = key && BigStickyLastModifier = modifier
@@ -4691,6 +4724,10 @@ BigStickyMouseUp()
     DllCall("ReleaseCapture")
     SetTimer ClearBigStickyGestureTip, 0
     ToolTip()                                     ; value tooltip stops as soon as the click is released
+    if (BigInfluenceKey != "") {
+        FinishBigStickyInfluence()
+        return 0
+    }
     if (BigStickyMoveActive) {
         FinishBigStickyMove()
         return 0
@@ -4856,6 +4893,307 @@ FinishBigStickyGesture(key)
         WriteBrushValues(values.water, values.opacity)
     }
     SaveStickyPresets()
+}
+
+; =====================================================================
+; Influence: Alt + drag on the split Big pad.
+;   left half  = the saved color (origin, never touched)
+;   right half = the color being edited. At the press it is the INFLUENCE color (B); during the drag
+;                it shows origin -> B according to the drag (rate 0 .. 1); the pad is not split at rate 0.
+;   release    = the mixed color is written into Rebelle (the sync and "Edit" read Rebelle's color);
+;                the influence stays in memory so that the next drag can start again from the origin.
+; The calculation itself is MixInfluenceColors (below): the gesture only produces a rate.
+; =====================================================================
+; The two ends of a split pad: the saved color and the color being edited. False if it is not split.
+GetBigInfluenceEnds(key, &origin, &current)
+{
+    global StickyGlobalTileKey, GlobalColorBase, GlobalColor
+    global ActiveStickyKey, StickyColors, BigStickyPreviewColors
+
+    origin := "", current := ""
+    if (key = StickyGlobalTileKey) {
+        if (GlobalColorBase = "")
+            return false
+        origin := NormalizeStickyHexColor(GlobalColorBase)
+        current := NormalizeStickyHexColor(GlobalColor)
+    } else {
+        if (key != ActiveStickyKey || !StickyColors.Has(key) || !BigStickyPreviewColors.Has(key))
+            return false
+        origin := NormalizeStickyHexColor(StickyColors[key])
+        current := NormalizeStickyHexColor(BigStickyPreviewColors[key])
+    }
+    return origin != current
+}
+
+IsBigStickyInfluenceTarget(key)
+{
+    return GetBigInfluenceEnds(key, &origin, &current)
+}
+
+BeginBigStickyInfluence(key, hwnd)
+{
+    global BigInfluenceKey, BigInfluenceOrigin, BigInfluenceColor, BigInfluenceMix, BigInfluenceMemory
+    global BigInfluenceStartX, BigInfluenceMoved, BigInfluenceLastRate
+    global PipettePendingKey, StickyColors, StickyGlobalTileKey, GlobalColor
+    global BigStickyLastModifiedKey, BigStickyLastModifier, BigStickyLastModifiedTick
+
+    GetBigInfluenceEnds(key, &origin, &current)
+    influence := current
+    pend := PipettePendingKey
+    if (pend != "" && pend != key) {
+        ; Alt + click on another pad just before: its color is the influence (it is not applied here;
+        ; the pending pipette is dropped as soon as the drag really starts)
+        pendColor := (pend = StickyGlobalTileKey) ? GlobalColor : (StickyColors.Has(pend) ? StickyColors[pend] : "")
+        if (pendColor != "")
+            influence := NormalizeStickyHexColor(pendColor)
+    } else if (BigInfluenceMemory.Has(key)) {
+        ; the right half is still our last mix: keep the influence color we had
+        mem := BigInfluenceMemory[key]
+        if (mem.origin = origin && mem.result = current)
+            influence := mem.influence
+    }
+    BigStickyLastModifiedKey := "", BigStickyLastModifier := "", BigStickyLastModifiedTick := 0
+    BigInfluenceKey := key
+    BigInfluenceOrigin := origin
+    BigInfluenceColor := influence
+    BigInfluenceMix := current
+    BigInfluenceMoved := false
+    BigInfluenceLastRate := -1
+    MouseGetPos &mx
+    BigInfluenceStartX := mx
+    try ShowBigStickyDragGuard(key)         ; nothing reaches the canvas during the drag
+    DllCall("SetCapture", "Ptr", hwnd)
+    SetTimer TrackBigStickyInfluence, 15
+    RaiseBigStickyOverlays()
+    SetTimer RaiseBigStickyOverlays, -30
+}
+
+TrackBigStickyInfluence()
+{
+    global BigInfluenceKey, BigInfluenceOrigin, BigInfluenceColor, BigInfluenceMix
+    global BigInfluenceStartX, BigInfluenceMoved, BigInfluenceLastRate
+    global BigInfluenceDeadZone, BigInfluenceSpan, BigInfluenceCurve
+    global PipettePendingKey, BigStickyDots, DotDiameter, DotOuterWidth
+
+    if (BigInfluenceKey = "") {
+        SetTimer TrackBigStickyInfluence, 0
+        return
+    }
+    if !IsLButtonDown() {
+        SetTimer TrackBigStickyInfluence, 0
+        return BigStickyMouseUp()
+    }
+    MouseGetPos &mx
+    dx := mx - BigInfluenceStartX
+    if (!BigInfluenceMoved) {
+        if (Abs(dx) < BigInfluenceDeadZone)
+            return                          ; still a tap: nothing changes
+        BigInfluenceMoved := true
+        if (PipettePendingKey != "")
+            CancelPendingPipette()          ; the drag took over: no pipette of the other pad
+    }
+    span := UiPadSize() * BigInfluenceSpan
+    u := Max(0, Min(1, (dx - BigInfluenceDeadZone) / span))
+    rate := u ** BigInfluenceCurve
+    if (rate = BigInfluenceLastRate)
+        return
+    BigInfluenceLastRate := rate
+    mix := MixInfluenceColors(BigInfluenceOrigin, BigInfluenceColor, rate)
+    BigInfluenceMix := mix
+    ShowBigStickyInfluencePreview(BigInfluenceKey, mix)
+    if BigStickyDots.Has(BigInfluenceKey) {
+        dot := BigStickyDots[BigInfluenceKey]
+        ToolTip("Influence " . Round(rate * 100) . " %"
+            , Integer(dot.centerX) - 40, Integer(dot.centerY) + DotDiameter // 2 + DotOuterWidth + 6)
+    }
+}
+
+; Shows the mix in the right half (the saved color stays on the left), without touching Rebelle.
+ShowBigStickyInfluencePreview(key, mix)
+{
+    global StickyGlobalTileKey, GlobalColor, BigStickyPreviewColors
+
+    if (key = StickyGlobalTileKey)
+        GlobalColor := mix
+    else
+        BigStickyPreviewColors[key] := mix
+    UpdateBigStickyColor(key, mix)
+}
+
+; Called by BigStickyMouseUp when the button is released.
+FinishBigStickyInfluence()
+{
+    global BigInfluenceKey, BigInfluenceMoved, BigInfluenceOrigin, BigInfluenceColor, BigInfluenceMix
+    global BigInfluenceMemory
+
+    SetTimer TrackBigStickyInfluence, 0
+    key := BigInfluenceKey
+    moved := BigInfluenceMoved
+    origin := BigInfluenceOrigin, influence := BigInfluenceColor, mix := BigInfluenceMix
+    BigInfluenceKey := "", BigInfluenceMoved := false
+    if (!moved)
+        return                              ; a tap: nothing happened, the sync stays as it was
+    BigInfluenceMemory[key] := {origin: origin, influence: influence, result: mix}
+    CommitBigStickyInfluence(key, mix)
+}
+
+; The mix goes into Rebelle at the release: the sync and "Edit" read Rebelle's color.
+CommitBigStickyInfluence(key, mix)
+{
+    global StickyGlobalTileKey, RecallDepth, RecallSerial
+
+    if (RecallDepth > 0)
+        return
+    RecallDepth += 1
+    try {
+        if (key = StickyGlobalTileKey) {
+            if (ApplyGlobalColor(mix))
+                SaveStickyPresets()
+        } else {
+            brush := GetCurrentBrushInfo(GetNavWindowHwnd(), true)
+            target := IsObject(brush) ? brush : {name: "the current tool", category: ""}
+            ApplyStickyColor(target, mix)
+        }
+    } catch as err {
+        ShowOSD("Influence not applied: " . err.Message, 3500)
+    } finally {
+        RecallDepth := Max(0, RecallDepth - 1)
+        RecallSerial += 1
+        SetTimer RefreshStickySyncLight, -1
+    }
+}
+
+; ---- THE CALCULATION: temporary version ------------------------------------------------------------
+; origin, influence: "RRGGBB"; rate: 0 (origin) .. 1 (influence). Returns "RRGGBB".
+; For now a straight blend channel by channel, only there to test the gesture. The realistic mix
+; (subtractive, quantity of paint B added) will replace this function; nothing else changes.
+MixInfluenceColors(origin, influence, rate)
+{
+    rate := Max(0, Min(1, rate))
+    a := Integer("0x" . origin), b := Integer("0x" . influence)
+    result := 0
+    for shift in [16, 8, 0] {
+        ca := (a >> shift) & 0xFF, cb := (b >> shift) & 0xFF
+        result |= (Round(ca + (cb - ca) * rate) << shift)
+    }
+    return Format("{:06X}", result)
+}
+
+; ---- Influence on the MINI pad (same rules as the Big pads) ----------------------------------------
+; The Mini pad is split when the live color (MiniPadTintColor) differs from the saved color of the active
+; Sticky (or the Global base): left = saved color, right = live color. Alt + drag on that split pad = influence.
+; (Alt + click on a palette tile stays the pipette; the Mini pad itself has no other use for Alt.)
+
+; The ends of the split Mini pad. False if it is not split.
+GetMiniInfluenceEnds(&origin, &current, &key)
+{
+    global MiniPadTintColor, CachedBrushInfo, StickyColors, StickyGlobalTileKey
+
+    origin := "", current := "", key := ""
+    if (MiniPadTintColor = "")
+        return false
+    live := NormalizeStickyHexColor(MiniPadTintColor)
+    GetMiniPadRenderColors(live, &left, &right)
+    if (right = "")
+        return false
+    origin := NormalizeStickyHexColor(left)
+    current := NormalizeStickyHexColor(right)
+    activeId := IsObject(CachedBrushInfo) ? GetStickyModeKey(CachedBrushInfo) : ""
+    key := (activeId != "" && StickyColors.Has(activeId)) ? activeId : StickyGlobalTileKey
+    return origin != current
+}
+
+IsMiniInfluenceTarget()
+{
+    return GetMiniInfluenceEnds(&origin, &current, &key)
+}
+
+BeginMiniInfluence(mouseX)
+{
+    global MiniInfluenceActive, MiniInfluenceKey, MiniInfluenceOrigin, MiniInfluenceColor, MiniInfluenceMix
+    global MiniInfluenceStartX, MiniInfluenceMoved, MiniInfluenceLastRate
+    global BigInfluenceMemory, PipettePendingKey, StickyColors, StickyGlobalTileKey, GlobalColor
+
+    GetMiniInfluenceEnds(&origin, &current, &key)
+    influence := current
+    pend := PipettePendingKey
+    if (pend != "" && pend != key) {
+        ; Alt + click on a tile just before: its color is the influence (dropped pipette once the drag starts)
+        pendColor := (pend = StickyGlobalTileKey) ? GlobalColor : (StickyColors.Has(pend) ? StickyColors[pend] : "")
+        if (pendColor != "")
+            influence := NormalizeStickyHexColor(pendColor)
+    } else if (BigInfluenceMemory.Has(key)) {
+        mem := BigInfluenceMemory[key]
+        if (mem.origin = origin && mem.result = current)
+            influence := mem.influence
+    }
+    MiniInfluenceActive := true
+    MiniInfluenceKey := key
+    MiniInfluenceOrigin := origin
+    MiniInfluenceColor := influence
+    MiniInfluenceMix := current
+    MiniInfluenceStartX := mouseX
+    MiniInfluenceMoved := false
+    MiniInfluenceLastRate := -1
+    SetTimer HideXYColorSquare, 0
+    try ShowXYPadDragGuard()                ; nothing reaches the canvas during the drag
+    SetTimer TrackMiniInfluence, 15
+}
+
+TrackMiniInfluence()
+{
+    global MiniInfluenceActive, MiniInfluenceOrigin, MiniInfluenceColor, MiniInfluenceMix
+    global MiniInfluenceStartX, MiniInfluenceMoved, MiniInfluenceLastRate
+    global BigInfluenceDeadZone, BigInfluenceSpan, BigInfluenceCurve
+    global PipettePendingKey, MiniPadRect
+
+    if (!MiniInfluenceActive) {
+        SetTimer TrackMiniInfluence, 0
+        return
+    }
+    if !IsLButtonDown() {
+        SetTimer TrackMiniInfluence, 0
+        return FinishMiniInfluence()
+    }
+    MouseGetPos &mx
+    dx := mx - MiniInfluenceStartX
+    if (!MiniInfluenceMoved) {
+        if (Abs(dx) < BigInfluenceDeadZone)
+            return                          ; still a tap: nothing changes
+        MiniInfluenceMoved := true
+        if (PipettePendingKey != "")
+            CancelPendingPipette()          ; the drag took over: no pipette of the other tile
+    }
+    span := UiPadSize() * BigInfluenceSpan
+    u := Max(0, Min(1, (dx - BigInfluenceDeadZone) / span))
+    rate := u ** BigInfluenceCurve
+    if (rate = MiniInfluenceLastRate)
+        return
+    MiniInfluenceLastRate := rate
+    mix := MixInfluenceColors(MiniInfluenceOrigin, MiniInfluenceColor, rate)
+    MiniInfluenceMix := mix
+    UpdateMiniPadColor(mix, true)           ; the right half shows the mix; Rebelle is not touched yet
+    ToolTip("Influence " . Round(rate * 100) . " %", MiniPadRect.l, MiniPadRect.b + 6)
+}
+
+FinishMiniInfluence()
+{
+    global MiniInfluenceActive, MiniInfluenceMoved, MiniInfluenceKey, MiniInfluenceOrigin
+    global MiniInfluenceColor, MiniInfluenceMix, BigInfluenceMemory
+
+    SetTimer TrackMiniInfluence, 0
+    if (!MiniInfluenceActive)
+        return
+    key := MiniInfluenceKey
+    moved := MiniInfluenceMoved
+    origin := MiniInfluenceOrigin, influence := MiniInfluenceColor, mix := MiniInfluenceMix
+    MiniInfluenceActive := false, MiniInfluenceMoved := false
+    HideXYPadDragGuard()
+    ToolTip()
+    if (!moved)
+        return                              ; a tap: nothing happened
+    BigInfluenceMemory[key] := {origin: origin, influence: influence, result: mix}
+    CommitBigStickyInfluence(key, mix)      ; the mix goes into Rebelle (the sync and "Edit" read it)
 }
 
 GetBigStickyCommandAction(localY)
@@ -6715,7 +7053,7 @@ UpdateBigStickyColorFromHex(color, commit := false)
     global BigStickyPreviewColors, BigStickyAutoSaveActiveColor, StickyGlobalTileKey
 
     if (StickyDisplayMode != "Big" || !RegExMatch(color, "i)^[0-9a-f]{6}$")
-        || !IsObject(CachedBrushInfo))
+        || !IsObject(CachedBrushInfo) || BigInfluenceKey != "")     ; not during an influence drag
         return
 
     color := StrUpper(color)
@@ -7453,12 +7791,12 @@ SyncDotColor()
     newPureColor := ReadHexColorFast()
     if (RecallDepth > 0 || RecallSerial != startSerial)
         return
-    if (StickyDisplayMode = "Mini" && RegExMatch(newPureColor, "i)^[0-9a-f]{6}$"))
+    if (StickyDisplayMode = "Mini" && RegExMatch(newPureColor, "i)^[0-9a-f]{6}$") && !MiniInfluenceActive)
         MiniPadTintColor := StrUpper(newPureColor)
     refreshStickySquares := false
     currentStickyId := GetStickyModeKey(brush)
     if (StickyDisplayMode = "Big" && currentStickyId != ""
-        && StickyColors.Has(currentStickyId)) {
+        && StickyColors.Has(currentStickyId) && BigInfluenceKey = "") {     ; not during an influence drag
         if (newPureColor != StickyColors[currentStickyId]) {
             if BigStickyAutoSaveActiveColor {
                 StickyColors[currentStickyId] := newPureColor
