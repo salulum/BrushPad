@@ -3,6 +3,7 @@
 ; Included by the main script (#Include). Do not run it on its own.
 ;   - GDI+ start/stop, SVG "DropLevel" relief (DropLevel.svg, next to the script)
 ;   - pad drawing (RenderPadSurfaceGdip) and the Big / Mini wrappers
+;   - pad shape (CoinsArrondisA.svg): rounded outline, 1 px light outline and drop shadow
 ; No UIA / Rebelle access here: only drawing.
 ; Shared globals read from the main script: BigStickyBandCount, StickyColors,
 ;   GlobalColorBase, StickyGlobalTileKey, MiniPadRenderCache, MiniPadLastRender.
@@ -13,6 +14,17 @@ global DropLevelSvgFile := A_ScriptDir . "\DropLevel.svg"
 global PadGdipToken := 0
 global DropLevelSvgData := ""
 global DropLevelSvgPaths := Map()
+
+; ---- Pad shape, outline and shadow (see "Pad shape" below) ------------------------------------
+global PadShapeSvgFile := A_ScriptDir . "\CoinsArrondisA.svg"
+global PadContourColor := "5F5F5F"      ; the 1 px outline of a pad (opaque)
+global PadShadowAlpha := 0.35           ; opacity of the shadow at the edge of the pad (0 to 1)
+global PadShadowPower := 2.0            ; fall-off: 1 = linear, 2 = softer, 3 = shorter
+global PadShapePixelOffset := 4         ; GDI+ pixel offset mode of the outline and shadow (4 = half pixel; try 3 if the outline looks blurred)
+global PadDrawHighlight := true         ; false = do not draw the white highlight path of DropLevel.svg
+global PadShapeDataCache := Map()       ; parsed shape files, by path
+global PadShapePaths := Map()           ; outline axis path, by shape file and size
+global PadShadowCache := Map()          ; shadow layer (Buffer), by shape file and size
 
 EnsurePadGdipStarted()
 {
@@ -37,7 +49,7 @@ EnsurePadGdipStarted()
 
 ShutdownPadGdip(*)
 {
-    global PadGdipToken, DropLevelSvgPaths
+    global PadGdipToken, DropLevelSvgPaths, PadShapePaths, PadShadowCache
 
     for size, paths in DropLevelSvgPaths {
         if (paths.colorPath)
@@ -46,6 +58,12 @@ ShutdownPadGdip(*)
             DllCall("gdiplus\GdipDeletePath", "Ptr", paths.highlightPath, "UInt")
     }
     DropLevelSvgPaths := Map()
+    for size, path in PadShapePaths {
+        if (path)
+            DllCall("gdiplus\GdipDeletePath", "Ptr", path, "UInt")
+    }
+    PadShapePaths := Map()
+    PadShadowCache := Map()
     if (PadGdipToken) {
         DllCall("gdiplus\GdiplusShutdown", "Ptr", PadGdipToken)
         PadGdipToken := 0
@@ -273,6 +291,291 @@ GetDropLevelSvgPaths(size)
     }
 }
 
+; =====================================================================
+; Pad shape (CoinsArrondisA.svg): rounded outline + drop shadow
+; The SVG holds ONE closed path: the outer edge of the pad (1 px outline included), a square with
+; rounded corners (absolute M L H V C Z, flattened transforms). Its viewBox is larger than the
+; path: the free border around it is the room of the shadow, in proportion to the pad.
+;   - the path scaled to the pad size is the outer edge of the pad;
+;   - the same path scaled to the pad inset by half a pixel is the AXIS of the 1 px outline
+;     (the outline is stroked on it) and the clip of the pad content;
+;   - the shadow is computed here (stacked strokes of decreasing opacity), once per pad size.
+; The window of a pad is (size + 2 * margin) pixels wide: margin = PadShadowMargin(size).
+; =====================================================================
+
+; Reads and parses the shape once. Throws an Error with a readable message when the file is
+; missing or unusable.
+GetPadShapeData(file := "")
+{
+    global PadShapeSvgFile, PadShapeDataCache
+
+    if (file = "")
+        file := PadShapeSvgFile
+    if PadShapeDataCache.Has(file)
+        return PadShapeDataCache[file]
+    if !FileExist(file)
+        throw Error("Could not find the shape SVG: " . file)
+
+    source := FileRead(file, "UTF-8")
+    if RegExMatch(source, "i)\btransform\s*=")
+        throw Error("A shape SVG must have flattened transforms (no transform attribute).")
+    if !RegExMatch(source, 'i)\bviewBox\s*=\s*"([^"]+)"', &viewBoxMatch)
+        throw Error("A shape SVG has no viewBox.")
+    viewParts := StrSplit(Trim(RegExReplace(StrReplace(viewBoxMatch[1], ",", " "), "\s+", " ")), " ")
+    if (viewParts.Length != 4)
+        throw Error("A shape SVG has an invalid viewBox.")
+    viewX := Float(viewParts[1]), viewY := Float(viewParts[2])
+    viewW := Float(viewParts[3]), viewH := Float(viewParts[4])
+    if (viewW <= 0 || viewH <= 0)
+        throw Error("A shape SVG viewBox dimensions must be positive.")
+    if !RegExMatch(source, 'is)<path\b[^>]*?\sd\s*=\s*"([^"]*)"', &pathMatch)
+        throw Error("A shape SVG has no path.")
+
+    ops := ParseSvgPathOps(pathMatch[1])
+    minX := "", minY := "", maxX := "", maxY := ""
+    for op in ops {
+        if (op[1] = "M" || op[1] = "Z")
+            continue
+        index := 2
+        while (index < op.Length) {
+            px := op[index], py := op[index + 1]
+            if (minX = "" || px < minX)
+                minX := px
+            if (maxX = "" || px > maxX)
+                maxX := px
+            if (minY = "" || py < minY)
+                minY := py
+            if (maxY = "" || py > maxY)
+                maxY := py
+            index += 2
+        }
+    }
+    if (minX = "")
+        throw Error("A shape SVG path is empty.")
+    width := maxX - minX, height := maxY - minY
+    if (width <= 0 || height <= 0)
+        throw Error("A shape SVG path has no size.")
+
+    ; free room between the path and the viewBox (smallest side), in SVG units
+    marginUnits := Max(0, Min(minX - viewX, minY - viewY
+        , viewX + viewW - maxX, viewY + viewH - maxY))
+    data := {ops: ops, minX: minX, minY: minY, width: width, height: height
+        , isSquare: Abs(width - height) <= width * 0.01, marginUnits: marginUnits}
+    PadShapeDataCache[file] := data
+    return data
+}
+
+; Pixels of shadow on each side of a shape of this size (0 = no room in the SVG).
+; file = "" means the pad shape; the dot passes its own file.
+PadShadowMargin(size, file := "")
+{
+    data := GetPadShapeData(file)
+    return Max(0, Round(data.marginUnits * size / data.width))
+}
+
+; The shape as a GDI+ path whose bounding square is (left, top, side x side).
+CreatePadShapePath(data, left, top, side)
+{
+    if (!data.isSquare)
+        throw Error("The SVG used for a pad or a dot must be a square.")
+    path := 0
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path, "UInt")
+        , "create the pad shape path")
+    try {
+        scale := side / data.width
+        for op in data.ops {
+            kind := op[1]
+            if (kind = "M") {
+                DllCall("gdiplus\GdipStartPathFigure", "Ptr", path, "UInt")
+            } else if (kind = "L") {
+                EnsurePadGdipStatus(DllCall("gdiplus\GdipAddPathLine", "Ptr", path
+                    , "Float", left + (op[2] - data.minX) * scale, "Float", top + (op[3] - data.minY) * scale
+                    , "Float", left + (op[4] - data.minX) * scale, "Float", top + (op[5] - data.minY) * scale
+                    , "UInt"), "add a pad shape line")
+            } else if (kind = "C") {
+                EnsurePadGdipStatus(DllCall("gdiplus\GdipAddPathBezier", "Ptr", path
+                    , "Float", left + (op[2] - data.minX) * scale, "Float", top + (op[3] - data.minY) * scale
+                    , "Float", left + (op[4] - data.minX) * scale, "Float", top + (op[5] - data.minY) * scale
+                    , "Float", left + (op[6] - data.minX) * scale, "Float", top + (op[7] - data.minY) * scale
+                    , "Float", left + (op[8] - data.minX) * scale, "Float", top + (op[9] - data.minY) * scale
+                    , "UInt"), "add a pad shape curve")
+            } else {
+                DllCall("gdiplus\GdipClosePathFigure", "Ptr", path, "UInt")
+            }
+        }
+        return path
+    } catch as err {
+        DllCall("gdiplus\GdipDeletePath", "Ptr", path, "UInt")
+        throw err
+    }
+}
+
+; A capsule (label) shape stretched to w x h: the scale comes from the SHORT side (the height of a
+; horizontal capsule, the width of a vertical one), so the rounded ends keep their curve; every point
+; beyond the middle of the long side is then moved by the difference of length.
+CreateCapsulePath(data, left, top, w, h, vertical := false)
+{
+    path := 0
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path, "UInt")
+        , "create the label shape path")
+    try {
+        if (vertical) {
+            scale := w / data.width
+            extra := Max(h, w + 1) - data.height * scale
+        } else {
+            scale := h / data.height
+            extra := Max(w, h + 1) - data.width * scale
+        }
+        midX := data.minX + data.width / 2
+        midY := data.minY + data.height / 2
+        for op in data.ops {
+            kind := op[1]
+            if (kind = "M") {
+                DllCall("gdiplus\GdipStartPathFigure", "Ptr", path, "UInt")
+            } else if (kind = "L" || kind = "C") {
+                pts := []
+                index := 2
+                while (index < op.Length) {
+                    px := op[index], py := op[index + 1]
+                    x := left + (px - data.minX) * scale
+                    y := top + (py - data.minY) * scale
+                    if (vertical) {
+                        if (py > midY)
+                            y += extra
+                    } else if (px > midX) {
+                        x += extra
+                    }
+                    pts.Push(x, y)
+                    index += 2
+                }
+                if (kind = "L") {
+                    EnsurePadGdipStatus(DllCall("gdiplus\GdipAddPathLine", "Ptr", path
+                        , "Float", pts[1], "Float", pts[2], "Float", pts[3], "Float", pts[4]
+                        , "UInt"), "add a label shape line")
+                } else {
+                    EnsurePadGdipStatus(DllCall("gdiplus\GdipAddPathBezier", "Ptr", path
+                        , "Float", pts[1], "Float", pts[2], "Float", pts[3], "Float", pts[4]
+                        , "Float", pts[5], "Float", pts[6], "Float", pts[7], "Float", pts[8]
+                        , "UInt"), "add a label shape curve")
+                }
+            } else {
+                DllCall("gdiplus\GdipClosePathFigure", "Ptr", path, "UInt")
+            }
+        }
+        return path
+    } catch as err {
+        DllCall("gdiplus\GdipDeletePath", "Ptr", path, "UInt")
+        throw err
+    }
+}
+
+; Axis of the 1 px outline (the shape inset by half a pixel), cached by pad size, in pad coordinates.
+GetPadShapeAxis(size, file := "")
+{
+    global PadShapePaths, PadShapeSvgFile
+
+    if (file = "")
+        file := PadShapeSvgFile
+    key := file . "|" . size
+    if PadShapePaths.Has(key)
+        return PadShapePaths[key]
+    if (size < 4)
+        throw Error("Shape size is too small for its outline.")
+    EnsurePadGdipStarted()
+    path := CreatePadShapePath(GetPadShapeData(file), 0.5, 0.5, size - 1)
+    PadShapePaths[key] := path
+    return path
+}
+
+; The shadow layer of a pad: a (size + 2 * margin) square, premultiplied 32-bit pixels, built once
+; per size. Transparent inside the pad (so the opacity bands stay readable), black fading out
+; to nothing over `margin` pixels outside it.
+GetPadShadowBuffer(size, file := "", alpha := "", power := "")
+{
+    global PadShadowCache, PadShapeSvgFile
+
+    if (file = "")
+        file := PadShapeSvgFile
+    key := file . "|" . size
+    if PadShadowCache.Has(key)
+        return PadShadowCache[key]
+    buf := BuildPadShadow(size, PadShadowMargin(size, file), file, alpha, power)
+    PadShadowCache[key] := buf
+    return buf
+}
+
+BuildPadShadow(size, margin, file := "", alpha := "", power := "")
+{
+    global PadShadowAlpha, PadShadowPower, PadShapePixelOffset
+
+    if (alpha = "")
+        alpha := PadShadowAlpha
+    if (power = "")
+        power := PadShadowPower
+    win := size + 2 * margin
+    buf := Buffer(win * win * 4, 0)
+    if (margin < 1)
+        return buf
+
+    EnsurePadGdipStarted()
+    data := GetPadShapeData(file)
+    axis := GetPadShapeAxis(size, file)
+    outline := CreatePadShapePath(data, 0, 0, size)
+    bitmap := 0, graphics := 0, pen := 0
+    try {
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", win, "Int", win
+            , "Int", win * 4, "Int", 0x000E200B, "Ptr", buf.Ptr, "Ptr*", &bitmap, "UInt")
+            , "wrap the pad shadow bitmap")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bitmap
+            , "Ptr*", &graphics, "UInt"), "create a pad shadow graphics context")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetCompositingMode", "Ptr", graphics
+            , "Int", 0, "UInt"), "set pad shadow composition")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", graphics
+            , "Int", 4, "UInt"), "enable antialiasing for the pad shadow")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics
+            , "Int", PadShapePixelOffset, "UInt"), "set pad shadow pixel alignment")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipTranslateWorldTransform", "Ptr", graphics
+            , "Float", margin, "Float", margin, "Int", 0, "UInt"), "offset the pad shadow")
+        ; Nothing is drawn inside the pad (CombineModeExclude). The clip edge is not antialiased,
+        ; but it lies under the 1 px outline, which is drawn over it with each render.
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetClipPath", "Ptr", graphics
+            , "Ptr", axis, "Int", 4, "UInt"), "keep the pad itself free of shadow")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePen1", "UInt", 0xFF000000, "Float", 1
+            , "Int", 0, "Ptr*", &pen, "UInt"), "create the pad shadow pen")
+        DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2, "UInt")
+
+        ; Stacked strokes of the outline, from the widest to the narrowest. A pixel at distance d
+        ; from the pad edge is covered by every stroke wider than d: the opacity of each stroke is
+        ; chosen so that the stack gives the wanted profile  PadShadowAlpha * (1 - d / margin) ^ power.
+        layers := Min(40, margin * 4)
+        targets := []
+        Loop layers
+            targets.Push(alpha * (1 - (A_Index - 0.5) / layers) ** power)
+        outerTarget := 0
+        Loop layers {
+            band := layers - A_Index + 1                  ; layers, layers - 1, ... 1
+            target := targets[band]
+            alpha := Round(Max(0, 1 - (1 - target) / (1 - outerTarget)) * 255)
+            outerTarget := target
+            if (alpha < 1)
+                continue
+            DllCall("gdiplus\GdipSetPenColor", "Ptr", pen, "UInt", alpha << 24, "UInt")
+            DllCall("gdiplus\GdipSetPenWidth", "Ptr", pen, "Float", 2 * band * margin / layers, "UInt")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipDrawPath", "Ptr", graphics, "Ptr", pen
+                , "Ptr", outline, "UInt"), "draw the pad shadow")
+        }
+    } finally {
+        if (pen)
+            DllCall("gdiplus\GdipDeletePen", "Ptr", pen, "UInt")
+        if (graphics)
+            DllCall("gdiplus\GdipDeleteGraphics", "Ptr", graphics, "UInt")
+        if (bitmap)
+            DllCall("gdiplus\GdipDisposeImage", "Ptr", bitmap, "UInt")
+        DllCall("gdiplus\GdipDeletePath", "Ptr", outline, "UInt")
+    }
+    return buf
+}
+
 EnsurePadGdipStatus(status, action)
 {
     if (status != 0)
@@ -319,14 +622,19 @@ FillDropLevelSvg(graphics, paths, hex, size, x, width)
             , "Ptr", factors, "Ptr", positions, "Int", 4, "UInt")
             , "set the SVG relief gradient stops")
         border := 1
-        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetClipRectI", "Ptr", graphics
-            , "Int", x, "Int", border, "Int", width, "Int", size - 2 * border
-            , "Int", 0, "UInt"), "clip the SVG relief")
+        ; The pad is already clipped to its rounded outline: narrow that clip (intersect), then
+        ; give it back as it was (save / restore) instead of resetting it.
+        state := 0
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSaveGraphics", "Ptr", graphics
+            , "UInt*", &state, "UInt"), "save the pad graphics state")
         try {
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipSetClipRectI", "Ptr", graphics
+                , "Int", x, "Int", border, "Int", width, "Int", size - 2 * border
+                , "Int", 1, "UInt"), "clip the SVG relief")
             EnsurePadGdipStatus(DllCall("gdiplus\GdipFillPath", "Ptr", graphics
                 , "Ptr", brush, "Ptr", paths.colorPath, "UInt"), "draw the SVG relief")
         } finally {
-            DllCall("gdiplus\GdipResetClip", "Ptr", graphics, "UInt")
+            DllCall("gdiplus\GdipRestoreGraphics", "Ptr", graphics, "UInt", state, "UInt")
         }
     } finally {
         if (brush)
@@ -336,34 +644,46 @@ FillDropLevelSvg(graphics, paths, hex, size, x, width)
 
 RenderPadSurfaceGdip(surface, tint, newTint := "")
 {
-    global BigStickyBandCount
+    global BigStickyBandCount, PadContourColor, PadShapePixelOffset, PadDrawHighlight
 
     EnsurePadGdipStarted()
     tint := NormalizeStickyHexColor(tint)
     newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
     if (newTint = tint)
         newTint := ""
+    ; size = the pad itself; the window (and its bitmap) is win = size + 2 * margin wide: the
+    ; margin holds the shadow. The pad is drawn in its own coordinates (0..size), shifted by the margin.
     size := surface.size
+    margin := surface.margin
+    win := surface.win
     border := 1
     inner := size - 2 * border
     if (inner < 1 || BigStickyBandCount < 1)
         throw Error("Invalid pad dimensions or opacity-band count.")
     paths := GetDropLevelSvgPaths(size)
-    bitmap := 0, graphics := 0
-    status := DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", size, "Int", size
-        , "Int", size * 4, "Int", 0x000E200B, "Ptr", surface.bits, "Ptr*", &bitmap, "UInt")
+    axis := GetPadShapeAxis(size)
+    shadow := GetPadShadowBuffer(size)
+    ; Layer 1: the shadow, already transparent where the pad is. The pad is drawn over it.
+    DllCall("RtlMoveMemory", "Ptr", surface.bits, "Ptr", shadow.Ptr, "UPtr", win * win * 4)
+    bitmap := 0, graphics := 0, pen := 0
+    status := DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", win, "Int", win
+        , "Int", win * 4, "Int", 0x000E200B, "Ptr", surface.bits, "Ptr*", &bitmap, "UInt")
     EnsurePadGdipStatus(status, "wrap the layered-window bitmap")
     try {
         EnsurePadGdipStatus(DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bitmap
             , "Ptr*", &graphics, "UInt"), "create a pad graphics context")
-        EnsurePadGdipStatus(DllCall("gdiplus\GdipGraphicsClear", "Ptr", graphics, "UInt", 0)
-            , "clear a pad surface")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipSetCompositingMode", "Ptr", graphics
             , "Int", 0, "UInt"), "set pad alpha composition")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", graphics
             , "Int", 0, "UInt"), "set pad edge rendering")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics
             , "Int", 3, "UInt"), "set pad pixel alignment")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipTranslateWorldTransform", "Ptr", graphics
+            , "Float", margin, "Float", margin, "Int", 0, "UInt"), "offset the pad inside its window")
+        ; The content (background, bands, relief) stays inside the rounded outline. This clip is not
+        ; antialiased, but its edge is the axis of the 1 px outline drawn last, which covers it.
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetClipPath", "Ptr", graphics
+            , "Ptr", axis, "Int", 0, "UInt"), "clip the pad to its outline")
 
         bg := GetStickyBackground()
         if (bg != "") {
@@ -416,17 +736,26 @@ RenderPadSurfaceGdip(surface, tint, newTint := "")
                 FillDropLevelSvg(graphics, paths, newTint, size, split, size - border - split)
             }
 
-            DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", 0xFFFFFFFF)
-            DllCall("gdiplus\GdipFillPath", "Ptr", graphics, "Ptr", brush, "Ptr", paths.highlightPath, "UInt")
+            if (PadDrawHighlight) {
+                DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", 0xFFFFFFFF)
+                DllCall("gdiplus\GdipFillPath", "Ptr", graphics, "Ptr", brush, "Ptr", paths.highlightPath, "UInt")
+            }
 
+            ; Last: the 1 px light outline, antialiased, stroked on the axis of the shape (half a
+            ; pixel inside the outer edge, so the straight sides are exactly one pixel wide).
+            DllCall("gdiplus\GdipResetClip", "Ptr", graphics, "UInt")
             EnsurePadGdipStatus(DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", graphics
-                , "Int", 0, "UInt"), "set crisp pad borders")
-            DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", 0xFF303030)
-            DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics, "Ptr", brush, "Int", 0, "Int", 0, "Int", size, "Int", border)
-            DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics, "Ptr", brush, "Int", 0, "Int", size - border, "Int", size, "Int", border)
-            DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics, "Ptr", brush, "Int", 0, "Int", border, "Int", border, "Int", inner)
-            DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics, "Ptr", brush, "Int", size - border, "Int", border, "Int", border, "Int", inner)
+                , "Int", 4, "UInt"), "enable antialiasing for the pad outline")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics
+                , "Int", PadShapePixelOffset, "UInt"), "set pad outline pixel alignment")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePen1", "UInt", PadColorWithAlpha(PadContourColor, 255)
+                , "Float", 1, "Int", 0, "Ptr*", &pen, "UInt"), "create the pad outline pen")
+            DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2, "UInt")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipDrawPath", "Ptr", graphics, "Ptr", pen
+                , "Ptr", axis, "UInt"), "draw the pad outline")
         } finally {
+            if (pen)
+                DllCall("gdiplus\GdipDeletePen", "Ptr", pen, "UInt")
             if (brush)
                 DllCall("gdiplus\GdipDeleteBrush", "Ptr", brush, "UInt")
         }
@@ -461,11 +790,12 @@ RenderXYPadSurface(surface, tint, newTint := "")
     if (newTint = tint)
         newTint := ""
     size := surface.size
+    win := surface.win          ; the window holds the pad plus its shadow margin
     bg := GetStickyBackground()
     cacheKey := tint . "|" . newTint . "|" . bg . "|" . size
     if (MiniPadRenderCache.Has(cacheKey)) {
         DllCall("RtlMoveMemory", "Ptr", surface.bits, "Ptr", MiniPadRenderCache[cacheKey]
-            , "UPtr", size * size * 4)
+            , "UPtr", win * win * 4)
         return PushXYPadSurface(surface, tint, bg, newTint)
     }
 
@@ -476,8 +806,8 @@ RenderXYPadSurface(surface, tint, newTint := "")
             break
         }
     }
-    copy := Buffer(size * size * 4)
-    DllCall("RtlMoveMemory", "Ptr", copy, "Ptr", surface.bits, "UPtr", size * size * 4)
+    copy := Buffer(win * win * 4)
+    DllCall("RtlMoveMemory", "Ptr", copy, "Ptr", surface.bits, "UPtr", win * win * 4)
     MiniPadRenderCache[cacheKey] := copy
     return PushXYPadSurface(surface, tint, bg, newTint)
 }
@@ -486,13 +816,14 @@ PushXYPadSurface(surface, tint, bg, newTint := "")
 {
     global MiniPadLastRender
 
-    size := surface.size
+    ; surface.x / surface.y = top-left of the pad; the window starts `margin` pixels before it.
+    win := surface.win
     blend := Buffer(4, 0)
     NumPut("UChar", 0, blend, 0), NumPut("UChar", 0, blend, 1)
     NumPut("UChar", 255, blend, 2), NumPut("UChar", 1, blend, 3)
     dst := Buffer(8, 0), src := Buffer(8, 0), dim := Buffer(8, 0)
-    NumPut("Int", surface.x, dst, 0), NumPut("Int", surface.y, dst, 4)
-    NumPut("Int", size, dim, 0), NumPut("Int", size, dim, 4)
+    NumPut("Int", surface.x - surface.margin, dst, 0), NumPut("Int", surface.y - surface.margin, dst, 4)
+    NumPut("Int", win, dim, 0), NumPut("Int", win, dim, 4)
     if !DllCall("user32\UpdateLayeredWindow", "Ptr", surface.hwnd, "Ptr", 0
         , "Ptr", dst, "Ptr", dim, "Ptr", surface.dc, "Ptr", src, "UInt", 0
         , "Ptr", blend, "UInt", 2, "Int")

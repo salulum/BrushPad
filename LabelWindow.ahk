@@ -1,0 +1,198 @@
+; =====================================================================
+; LabelWindow.ahk  -  the labels (brush names, categories): a capsule with a 1 px outline and the
+;                     text, one per-pixel-alpha window per label. No shadow.
+; Shapes: Etiquettes-brush.svg (horizontal capsule) and Etiquettes-Catego-Test.svg (vertical
+; capsule). A label is stretched to the wanted size by PadRender.ahk (CreateCapsulePath).
+; The text is drawn here with GDI+ (gray-scale antialiasing: ClearType does not work on a
+; per-pixel-alpha window), so the label is a single window: its hwnd is what the mouse handlers see.
+; =====================================================================
+
+global LabelShapeSvgFile := A_ScriptDir . "\Etiquettes-brush.svg"             ; horizontal capsule
+global LabelCategoryShapeSvgFile := A_ScriptDir . "\Etiquettes-Catego-Test.svg"  ; vertical capsule
+global LabelFillColor := "E1E1E1"
+global LabelTextColor := "101010"
+global LabelContourColor := "D9D9D9"
+global LabelPaintState := Map()         ; hwnd -> what the window shows (to skip a useless redraw)
+global LabelPosState := Map()           ; hwnd -> last position given (to skip a useless move)
+
+; A hidden, empty label window (layered, never activated). Everything is drawn by ShowLabelWindow.
+CreateLabelWindow(clickThrough := false)
+{
+    options := "+AlwaysOnTop -Caption +ToolWindow +E0x08080000"
+    if (clickThrough)
+        options .= " +E0x20"
+    g := Gui(options)
+    g.MarginX := 0, g.MarginY := 0
+    g.Show("Hide x0 y0 w10 h10")      ; a first sized Show: later ones then keep the size drawn by ShowLabelWindow
+    return g
+}
+
+DestroyLabelWindow(g)
+{
+    global LabelPaintState, LabelPosState
+
+    hwnd := 0
+    try hwnd := g.Hwnd
+    if (hwnd && LabelPaintState.Has(hwnd))
+        LabelPaintState.Delete(hwnd)
+    if (hwnd && LabelPosState.Has(hwnd))
+        LabelPosState.Delete(hwnd)
+    try g.Hide()
+    try g.Destroy()
+}
+
+; First letter of a category, shown in its vertical bar until the icons are there.
+GetStickyCategoryInitial(category)
+{
+    text := Trim(GetStickyCategoryShortText(category))
+    return (text = "") ? "" : StrUpper(SubStr(text, 1, 1))
+}
+
+; Draws the label (only if something changed) and puts it at x, y on the screen.
+;   vertical  : vertical capsule; the text (an initial) sits in its top square.
+;   bold      : bold text (categories).
+ShowLabelWindow(g, x, y, w, h, text := "", vertical := false, bold := false)
+{
+    global LabelPaintState, LabelPosState
+
+    hwnd := g.Hwnd
+    state := w . "|" . h . "|" . text . "|" . (vertical ? 1 : 0) . "|" . (bold ? 1 : 0)
+    if (!LabelPaintState.Has(hwnd) || LabelPaintState[hwnd] != state) {
+        PaintLabelWindow(hwnd, w, h, text, vertical, bold)
+        LabelPaintState[hwnd] := state
+    }
+    ; A window that is already in place is left alone: moving or showing it again every refresh would
+    ; change the stacking order of the windows and make them flicker.
+    place := x . "," . y
+    if (!LabelPosState.Has(hwnd) || LabelPosState[hwnd] != place) {
+        g.Move(x, y)
+        LabelPosState[hwnd] := place
+    }
+    if (!DllCall("user32\IsWindowVisible", "Ptr", hwnd, "Int"))
+        g.Show("NoActivate")
+}
+
+; Draws a label into its window. Nothing is kept: the system holds the picture of a layered window,
+; so the bitmap is released as soon as UpdateLayeredWindow returns.
+PaintLabelWindow(hwnd, w, h, text, vertical, bold)
+{
+    global LabelShapeSvgFile, LabelCategoryShapeSvgFile
+    global LabelFillColor, LabelTextColor, LabelContourColor, PadShapePixelOffset
+
+    EnsurePadGdipStarted()
+    w := Max(w, 4), h := Max(h, 4)
+    data := GetPadShapeData(vertical ? LabelCategoryShapeSvgFile : LabelShapeSvgFile)
+
+    bmi := Buffer(40, 0)
+    NumPut("UInt", 40, bmi, 0), NumPut("Int", w, bmi, 4)
+    NumPut("Int", -h, bmi, 8), NumPut("UShort", 1, bmi, 12)
+    NumPut("UShort", 32, bmi, 14), NumPut("UInt", 0, bmi, 16)
+    NumPut("UInt", w * h * 4, bmi, 20)
+    bits := 0
+    hbmp := 0
+    screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
+    dpiY := 96
+    try {
+        hbmp := DllCall("gdi32\CreateDIBSection", "Ptr", screenDC, "Ptr", bmi, "UInt", 0
+            , "Ptr*", &bits, "Ptr", 0, "UInt", 0, "Ptr")
+        dpi := DllCall("gdi32\GetDeviceCaps", "Ptr", screenDC, "Int", 90, "Int")
+        if (dpi > 0)
+            dpiY := dpi
+    } finally {
+        DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDC)
+    }
+    if (!hbmp)
+        throw Error("Could not create the label bitmap.")
+    dc := DllCall("gdi32\CreateCompatibleDC", "Ptr", 0, "Ptr")
+    oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", hbmp, "Ptr")
+    bitmap := 0, graphics := 0, axis := 0, brush := 0, pen := 0
+    family := 0, font := 0, textFormat := 0, textBrush := 0
+    try {
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h
+            , "Int", w * 4, "Int", 0x000E200B, "Ptr", bits, "Ptr*", &bitmap, "UInt")
+            , "wrap the label bitmap")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bitmap
+            , "Ptr*", &graphics, "UInt"), "create a label graphics context")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", graphics
+            , "Int", 4, "UInt"), "enable antialiasing for the label")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics
+            , "Int", PadShapePixelOffset, "UInt"), "set label pixel alignment")
+
+        ; Fill and 1 px outline on the same path: the shape inset by half a pixel, so the outline
+        ; covers exactly the outermost pixel of the label.
+        axis := CreateCapsulePath(data, 0.5, 0.5, w - 1, h - 1, vertical)
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", PadColorWithAlpha(LabelFillColor, 255)
+            , "Ptr*", &brush, "UInt"), "create the label fill")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipFillPath", "Ptr", graphics, "Ptr", brush
+            , "Ptr", axis, "UInt"), "fill the label")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePen1", "UInt", PadColorWithAlpha(LabelContourColor, 255)
+            , "Float", 1, "Int", 0, "Ptr*", &pen, "UInt"), "create the label outline pen")
+        DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2, "UInt")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipDrawPath", "Ptr", graphics, "Ptr", pen
+            , "Ptr", axis, "UInt"), "draw the label outline")
+
+        if (text != "") {
+            ; Segoe UI like the rest of the interface; size in points at the current scale -> pixels.
+            points := bold ? UiFont(9) : UiFont(8)
+            emSize := DllCall("kernel32\MulDiv", "Int", points, "Int", dpiY, "Int", 72, "Int")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipSetTextRenderingHint", "Ptr", graphics
+                , "Int", 3, "UInt"), "set the label text rendering")         ; AntiAliasGridFit
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateFontFamilyFromName", "WStr", "Segoe UI"
+                , "Ptr", 0, "Ptr*", &family, "UInt"), "find the label font")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateFont", "Ptr", family, "Float", emSize
+                , "Int", bold ? 1 : 0, "Int", 2, "Ptr*", &font, "UInt"), "create the label font")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateStringFormat", "Int", 0, "Int", 0
+                , "Ptr*", &textFormat, "UInt"), "create the label text format")
+            DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", textFormat, "Int", 1, "UInt")       ; centered
+            DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", textFormat, "Int", 1, "UInt")   ; middle
+            DllCall("gdiplus\GdipSetStringFormatTrimming", "Ptr", textFormat, "Int", 3, "UInt")    ; "..."
+            DllCall("gdiplus\GdipSetStringFormatFlags", "Ptr", textFormat, "Int", 0x1000, "UInt")  ; one line
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", PadColorWithAlpha(LabelTextColor, 255)
+                , "Ptr*", &textBrush, "UInt"), "create the label text brush")
+
+            rect := Buffer(16, 0)
+            if (vertical) {
+                ; the initial sits in the top square of the bar (the round end)
+                NumPut("Float", 0, rect, 0), NumPut("Float", 0, rect, 4)
+                NumPut("Float", w, rect, 8), NumPut("Float", w, rect, 12)
+            } else {
+                inset := Round(h * 0.45)     ; the rounded ends take about half the height on each side
+                NumPut("Float", inset, rect, 0), NumPut("Float", 0, rect, 4)
+                NumPut("Float", Max(1, w - 2 * inset), rect, 8), NumPut("Float", h, rect, 12)
+            }
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipDrawString", "Ptr", graphics, "WStr", text, "Int", -1
+                , "Ptr", font, "Ptr", rect, "Ptr", textFormat, "Ptr", textBrush, "UInt"), "draw the label text")
+        }
+
+        ; Hand the picture to the window (position kept: no destination point).
+        blend := Buffer(4, 0)
+        NumPut("UChar", 0, blend, 0), NumPut("UChar", 0, blend, 1)
+        NumPut("UChar", 255, blend, 2), NumPut("UChar", 1, blend, 3)
+        src := Buffer(8, 0), dim := Buffer(8, 0)
+        NumPut("Int", w, dim, 0), NumPut("Int", h, dim, 4)
+        DllCall("user32\UpdateLayeredWindow", "Ptr", hwnd, "Ptr", 0, "Ptr", 0, "Ptr", dim
+            , "Ptr", dc, "Ptr", src, "UInt", 0, "Ptr", blend, "UInt", 2, "Int")
+    } finally {
+        if (textBrush)
+            DllCall("gdiplus\GdipDeleteBrush", "Ptr", textBrush, "UInt")
+        if (textFormat)
+            DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", textFormat, "UInt")
+        if (font)
+            DllCall("gdiplus\GdipDeleteFont", "Ptr", font, "UInt")
+        if (family)
+            DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", family, "UInt")
+        if (pen)
+            DllCall("gdiplus\GdipDeletePen", "Ptr", pen, "UInt")
+        if (brush)
+            DllCall("gdiplus\GdipDeleteBrush", "Ptr", brush, "UInt")
+        if (axis)
+            DllCall("gdiplus\GdipDeletePath", "Ptr", axis, "UInt")
+        if (graphics)
+            DllCall("gdiplus\GdipDeleteGraphics", "Ptr", graphics, "UInt")
+        if (bitmap)
+            DllCall("gdiplus\GdipDisposeImage", "Ptr", bitmap, "UInt")
+        DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", oldBitmap)
+        DllCall("gdi32\DeleteObject", "Ptr", hbmp)
+        DllCall("gdi32\DeleteDC", "Ptr", dc)
+    }
+}

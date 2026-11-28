@@ -134,10 +134,10 @@ UiBigNameH()
     return UiS(18)
 }
 
-; Smallest footprint kept on screen: strip + Global square, and Global square + its label.
+; Smallest footprint kept on screen: strip + category bar + Global square, and Global square + its label.
 UiBigBlockW()
 {
-    return UiStripW() + UiPadSize()
+    return UiStripW() + UiBigLabelH() + UiPadSize()
 }
 
 UiBigBlockH()

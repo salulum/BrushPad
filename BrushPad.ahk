@@ -55,6 +55,7 @@
 #Include %A_ScriptDir%\UiScale.ahk   ; size of the Sticky interface (one scale, every metric)
 #Include %A_ScriptDir%\PadRender.ahk   ; GDI+ pad rendering + SVG relief
 #Include %A_ScriptDir%\DotWindow.ahk   ; color dot window
+#Include %A_ScriptDir%\LabelWindow.ahk ; labels: capsule, 1 px outline and text
 
 SetWorkingDir A_ScriptDir
 CoordMode "Mouse", "Screen"
@@ -238,6 +239,8 @@ global StickyModesCtrls := ""
 global BigStickyWindows := Map()
 global BigStickyHwndKeys := Map()
 global BigStickyLabels := Map()
+global BigStickyLabelWindows := Map()   ; one capsule window per Big category bar / brush name
+global BigStickyZDirty := true          ; the layers (labels under pads) must be put in order again
 global BigStickyDots := Map()
 global BigStickyDragGuards := []
 global BigStickyLabelGui := ""
@@ -304,6 +307,7 @@ global StickyPresetsDirty := false
 global StickyIniWritten := Map()
 global CachedBrushInfo := ""
 global BrushReadFailed := false           ; the last periodic read of the current brush found none (tool without brush)
+global PipettePendingKey := ""           ; Sticky whose pipette (Alt + click) waits for the double-click delay
 global LastCmdBrushKnown := ""            ; last "brush known" state the command strip was refreshed for
 global CachedBrushHwnd := 0
 global CachedBrushPanelHwnd := 0
@@ -3264,6 +3268,8 @@ StickyTileMouseDown(wParam, lParam, msg, hwnd)
         doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
         if (StickyTileLastModifiedKey = key && StickyTileLastModifier = modifier
             && A_TickCount - StickyTileLastModifiedTick <= doubleClickTime) {
+            if (modifier = "Alt")
+                CancelPendingPipette()              ; Alt + double click = delete, not a pipette
             StickyTilePendingAction := GetStickyTileActionForModifier(modifier)
             StickyTileLastModifiedKey := ""
             StickyTileLastModifier := ""
@@ -3273,6 +3279,8 @@ StickyTileMouseDown(wParam, lParam, msg, hwnd)
             StickyTileLastModifiedKey := key
             StickyTileLastModifier := modifier
             StickyTileLastModifiedTick := A_TickCount
+            if (modifier = "Alt")
+                SchedulePipette(key)                ; Alt + click: pipette, unless a second click follows
         }
         return 0
     }
@@ -3298,6 +3306,8 @@ StickyTileMouseDoubleClick(wParam, lParam, msg, hwnd)
         if (modifier != "" && BigStickyLastModifiedKey = key
             && BigStickyLastModifier = modifier
             && A_TickCount - BigStickyLastModifiedTick <= doubleClickTime) {
+            if (modifier = "Alt")
+                CancelPendingPipette()              ; Alt + double click = delete, not a pipette
             BigStickyGestureKey := key
             BigStickyGesturePendingSelect := GetStickyTileActionForModifier(modifier)
             BigStickyLastModifiedKey := "", BigStickyLastModifier := ""
@@ -3321,6 +3331,8 @@ StickyTileMouseDoubleClick(wParam, lParam, msg, hwnd)
         || A_TickCount - StickyTileLastModifiedTick > doubleClickTime)
         return
 
+    if (modifier = "Alt")
+        CancelPendingPipette()                      ; Alt + double click = delete, not a pipette
     StickyTileMouseKey := key
     StickyTilePendingAction := GetStickyTileActionForModifier(modifier)
     StickyTileLastModifiedKey := ""
@@ -4004,14 +4016,19 @@ GetStickyTileMonitor(refHwnd)
 
 CreateBigStickySurface(key, tint, x, y, size)
 {
+    ; x, y, size describe the PAD. Its window is larger by `margin` pixels on every side (room for
+    ; the drop shadow, see PadRender.ahk): surface.x / surface.y / surface.size stay those of the
+    ; pad, so every position and mouse calculation of the script is unchanged.
+    margin := PadShadowMargin(size)
+    win := size + 2 * margin
     g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
     g.MarginX := 0, g.MarginY := 0
-    g.Show(Format("Hide x{} y{} w{} h{}", x, y, size, size))
+    g.Show(Format("Hide x{} y{} w{} h{}", x - margin, y - margin, win, win))
     bmi := Buffer(40, 0)
-    NumPut("UInt", 40, bmi, 0), NumPut("Int", size, bmi, 4)
-    NumPut("Int", -size, bmi, 8), NumPut("UShort", 1, bmi, 12)
+    NumPut("UInt", 40, bmi, 0), NumPut("Int", win, bmi, 4)
+    NumPut("Int", -win, bmi, 8), NumPut("UShort", 1, bmi, 12)
     NumPut("UShort", 32, bmi, 14), NumPut("UInt", 0, bmi, 16)
-    NumPut("UInt", size * size * 4, bmi, 20)
+    NumPut("UInt", win * win * 4, bmi, 20)
     screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
     bits := 0
     try {
@@ -4025,7 +4042,7 @@ CreateBigStickySurface(key, tint, x, y, size)
     dc := DllCall("gdi32\CreateCompatibleDC", "Ptr", 0, "Ptr")
     oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
     surface := {key: key, tint: "", gui: g, hwnd: g.Hwnd, dc: dc, bitmap: bitmap
-        , oldBitmap: oldBitmap, bits: bits, x: x, y: y, size: size}
+        , oldBitmap: oldBitmap, bits: bits, x: x, y: y, size: size, margin: margin, win: win}
     if !RenderBigStickySurface(surface, tint) {
         DestroyBigStickySurface(surface)
         throw Error("Could not render Big Sticky alpha bitmap.")
@@ -4107,7 +4124,7 @@ ApplyUiScale(percent)
     global MiniPadCmdRect, MiniPadRenderCache, PureColor, AppliedColor, LastDotSyncKey
     global BigStickyWindows, BigStickyHwndKeys, BigStickyDots, BigStickyPositions
     global BigStickyCommandGui, BigStickyCommandHwnd, BigStickyCommandSurface
-    global BigStickyLabelGui, BigStickyLabels, BigStickyOrdinalStyle
+    global BigStickyLabelGui, BigStickyLabels, BigStickyOrdinalStyle, BigStickyLabelWindows
     global BigStickyCategoryLabelControls, BigStickyOrdinalLabelControls, BigStickyBrushLabelControls
     global XYGestureActive
 
@@ -4141,6 +4158,10 @@ ApplyUiScale(percent)
             try BigStickyLabelGui.Destroy()
         BigStickyLabelGui := ""
         BigStickyLabels.Clear()
+        for id, lbl in BigStickyLabelWindows
+            DestroyLabelWindow(lbl)
+        BigStickyLabelWindows.Clear()
+        BigStickyZDirty := true
         BigStickyOrdinalStyle.Clear()
         BigStickyCategoryLabelControls.Clear()
         BigStickyOrdinalLabelControls.Clear()
@@ -4203,10 +4224,9 @@ UpdateBigStickyColor(key, color)
     }
     if BigStickyDots.Has(key) {
         dot := BigStickyDots[key]
-        dot.tintCtrl.Opt("Background" . color)
-        dot.color := color
         applied := BlendColorWithWhite(color, dot.opacity)
-        dot.appliedCtrl.Opt("Background" . applied)
+        PaintDotWindow(dot.gui.Hwnd, color, applied)
+        dot.color := color
         dot.appliedColor := applied
     }
     return true
@@ -4227,7 +4247,7 @@ CreateBigStickyDot(entry, x, y, size)
 {
     applied := BlendColorWithWhite(entry.color, entry.opacity)
     parts := BuildDotWindow(entry.color, applied)
-    dot := {gui: parts.gui, tintCtrl: parts.tintCtrl, appliedCtrl: parts.appliedCtrl, key: entry.key
+    dot := {gui: parts.gui, key: entry.key
         , x: x, y: y, size: size, color: entry.color, opacity: entry.opacity
         , appliedColor: applied}
     UpdateBigStickyDot(dot, entry)
@@ -4250,20 +4270,16 @@ NormalizeStickyHexColor(color)
 
 UpdateBigStickyDot(dot, entry)
 {
-    global DotDiameter, DotOuterWidth
     shown := (entry.HasOwnProp("newColor") && entry.newColor != "") ? entry.newColor : entry.color
     tintChanged := dot.color != shown
     applied := BlendColorWithWhite(shown, entry.opacity)
-    if tintChanged {
-        dot.tintCtrl.Opt("Background" . shown)
+    if (tintChanged || dot.appliedColor != applied) {
+        PaintDotWindow(dot.gui.Hwnd, shown, applied)     ; the dot is drawn per pixel: redraw it
         dot.color := shown
-    }
-    if (dot.opacity != entry.opacity || tintChanged || dot.appliedColor != applied) {
-        dot.appliedCtrl.Opt("Background" . applied)
-        dot.opacity := entry.opacity
         dot.appliedColor := applied
     }
-    half := (DotDiameter + 2 * DotOuterWidth) / 2
+    dot.opacity := entry.opacity
+    half := DotHalf()          ; half of the dot WINDOW (shadow room included), centered on the dot
     zoneSize := dot.size - 2
     pctX := (entry.water > 0) ? Max(0, Min(100, entry.water - 0.5)) : 50   ; no water: centered
     pctY := Max(0, Min(100, entry.opacity - 0.5))
@@ -4278,6 +4294,33 @@ RaiseBigStickyDots()
     global BigStickyDots
     for key, dot in BigStickyDots
         DllCall("SetWindowPos", "Ptr", dot.gui.Hwnd, "Ptr", -1
+            , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
+}
+
+GetBigStickyLabelWindow(id)
+{
+    global BigStickyLabelWindows, BigStickyZDirty
+
+    if !BigStickyLabelWindows.Has(id) {
+        BigStickyLabelWindows[id] := CreateLabelWindow(false)
+        BigStickyZDirty := true
+    }
+    return BigStickyLabelWindows[id]
+}
+
+RaiseBigStickyLabelWindows()
+{
+    global BigStickyLabelWindows
+    for id, lbl in BigStickyLabelWindows
+        DllCall("SetWindowPos", "Ptr", lbl.Hwnd, "Ptr", -1
+            , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
+}
+
+RaiseBigStickyPadWindows()
+{
+    global BigStickyWindows
+    for key, surface in BigStickyWindows
+        DllCall("SetWindowPos", "Ptr", surface.hwnd, "Ptr", -1
             , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
 }
 
@@ -4507,6 +4550,8 @@ BigStickyMouseDown(hwnd, lParam)
         doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
         if (BigStickyLastModifiedKey = key && BigStickyLastModifier = modifier
             && A_TickCount - BigStickyLastModifiedTick <= doubleClickTime) {
+            if (modifier = "Alt")
+                CancelPendingPipette()              ; Alt + double click = delete, not a pipette
             BigStickyGestureKey := key
             BigStickyGesturePendingSelect := GetStickyTileActionForModifier(modifier)
             BigStickyLastModifiedKey := "", BigStickyLastModifier := ""
@@ -4515,6 +4560,8 @@ BigStickyMouseDown(hwnd, lParam)
         } else {
             BigStickyLastModifiedKey := key, BigStickyLastModifier := modifier
             BigStickyLastModifiedTick := A_TickCount
+            if (modifier = "Alt")
+                SchedulePipette(key)                ; Alt + click: pipette, unless a second click follows
         }
         return
     }
@@ -5012,7 +5059,7 @@ RefreshBigStickyGroupCore()
 {
     global StickyColors, StickyBrushInfo, StickyBrushValues, StickyGlobalTileKey
     global GlobalColor, GlobalWater, GlobalOpacity
-    global BigStickyWindows, BigStickyHwndKeys, BigStickyLabels, BigStickyDots
+    global BigStickyWindows, BigStickyHwndKeys, BigStickyLabels, BigStickyDots, BigStickyLabelWindows, BigStickyZDirty
     global BigStickyCategoryLabelControls, BigStickyOrdinalLabelControls, BigStickyBrushLabelControls
     global BigStickyLabelGui
     global BigStickyPositions, BigStickyX, BigStickyY
@@ -5223,52 +5270,35 @@ RefreshBigStickyGroupCore()
             BigStickyPositions.Delete(key)
     }
 
-    activeCategories := Map()
+    ; Category bars and brush names: one capsule window per label (LabelWindow.ahk), placed UNDER the pads
+    ; (RaiseBigStickyLabelWindows) so that the shadow of a pad falls on the label glued to it.
+    activeLabels := Map()
     for position in labelPositions {
-        category := position.text
-        activeCategories[category] := true
-        if !BigStickyCategoryLabelControls.Has(category) {
-            ctrl := BigStickyLabelGui.Add("Text", "x0 y0 w1 h1 Hidden Center +0x200 cFFFFFF Background454545"
-                , GetStickyCategoryShortText(category))
-            BigStickyCategoryLabelControls[category] := ctrl
-        }
-        ctrl := BigStickyCategoryLabelControls[category]
-        ctrl.Text := GetStickyCategoryShortText(category)
-        ctrl.Move(position.x, position.y, tileSize, labelH)
-        ctrl.Opt("-Hidden")
-        BigStickyLabels[ctrl.Hwnd] := position.key
+        id := "cat|" . position.text
+        activeLabels[id] := true
+        lbl := GetBigStickyLabelWindow(id)
+        ShowLabelWindow(lbl, BigStickyX + position.x, BigStickyY + position.y, position.w, position.h
+            , GetStickyCategoryInitial(position.text), true, true)
+        BigStickyLabels[lbl.Hwnd] := position.key
     }
-    for category, ctrl in BigStickyCategoryLabelControls {
-        if !activeCategories.Has(category) {
-            ctrl.Opt("+Hidden")
-            if BigStickyLabels.Has(ctrl.Hwnd)
-                BigStickyLabels.Delete(ctrl.Hwnd)
-        }
-    }
-
-    activeNames := Map()
     for position in layoutData.names {
-        key := position.key
-        activeNames[key] := true
-        if !BigStickyBrushLabelControls.Has(key) {
-            ctrl := BigStickyLabelGui.Add("Text"
-                , "x0 y0 w1 h1 Hidden Center +0x200 +0x100 +0x4000 +0x80 cFFFFFF Background454545"
-                , position.text)
-            ctrl.SetFont(Format("s{} Norm cFFFFFF", UiFont(8)), "Segoe UI")
-            BigStickyBrushLabelControls[key] := ctrl
-        }
-        ctrl := BigStickyBrushLabelControls[key]
-        ctrl.Text := position.text
-        ctrl.Move(position.x, position.y, tileSize, nameH)
-        ctrl.Opt("-Hidden")
-        BigStickyLabels[ctrl.Hwnd] := key
+        id := "name|" . position.key
+        activeLabels[id] := true
+        lbl := GetBigStickyLabelWindow(id)
+        ShowLabelWindow(lbl, BigStickyX + position.x, BigStickyY + position.y, tileSize, nameH, position.text)
+        BigStickyLabels[lbl.Hwnd] := position.key
     }
-    for key, ctrl in BigStickyBrushLabelControls {
-        if !activeNames.Has(key) {
-            ctrl.Opt("+Hidden")
-            if BigStickyLabels.Has(ctrl.Hwnd)
-                BigStickyLabels.Delete(ctrl.Hwnd)
-        }
+    unusedLabels := []
+    for id, lbl in BigStickyLabelWindows {
+        if !activeLabels.Has(id)
+            unusedLabels.Push(id)
+    }
+    for id in unusedLabels {
+        lbl := BigStickyLabelWindows[id]
+        if BigStickyLabels.Has(lbl.Hwnd)
+            BigStickyLabels.Delete(lbl.Hwnd)
+        DestroyLabelWindow(lbl)
+        BigStickyLabelWindows.Delete(id)
     }
 
     activeOrdinals := Map()
@@ -5287,7 +5317,7 @@ RefreshBigStickyGroupCore()
             || surface.bg != GetStickyBackground())
             && !RenderBigStickySurface(surface, entry.color, entry.newColor))
             throw Error("Could not update Big Sticky color surface.")
-        surface.gui.Move(surface.x, surface.y)
+        surface.gui.Move(surface.x - surface.margin, surface.y - surface.margin)
         surface.gui.Show("NoActivate")
 
         if !BigStickyDots.Has(entry.key)
@@ -5319,6 +5349,11 @@ RefreshBigStickyGroupCore()
                 BigStickyLabels.Delete(ctrl.Hwnd)
         }
     }
+    if (BigStickyZDirty) {                ; only when a label appeared or the group was shown again:
+        BigStickyZDirty := false          ; labels first, then the pads over them (their shadow falls on the labels)
+        RaiseBigStickyLabelWindows()
+        RaiseBigStickyPadWindows()
+    }
     ShowBigStickyCommand()
     RaiseBigStickyDots()
     if IsObject(BigStickyLabelGui) {
@@ -5334,72 +5369,79 @@ RefreshBigStickyGroupCore()
 BuildBigStickyPositions(groups, categories, layout, originX, originY, mon
     , tileSize, tileGap, labelH, nameH := 18)
 {
+    ; Per pad: the brush name sits ABOVE it, glued to it (nameH). Per category: a vertical bar glued to the
+    ; LEFT of its first pad (labelH wide, as high as a pad). Both are drawn under the shadow of the pads.
     stripW := UiStripW()                ; margin kept free on the left for the command strip
+    barW := labelH                      ; width of the vertical category bar
     tiles := Map()
-    labels := []
-    names := []
+    labels := []                        ; category bars: {text, key, x, y, w, h}
+    names := []                         ; brush names: {key, text, x, y}
     maxX := stripW
-    maxY := labelH
+    maxY := 0
     colStep := tileSize + tileGap       ; horizontal step
 
     if (layout = "Horizontal") {
         rightExtent := mon.r - originX
         cursorX := stripW
         rowY := 0
-        rowContentH := 0
+        rowH := nameH + tileSize        ; a row: the name band, then the pads
         for category in categories {
             items := groups[category]
-            if (cursorX + tileSize > rightExtent && cursorX > stripW) {
-                rowY += rowContentH + tileGap
-                rowContentH := 0
+            isGlobal := items[1].isGlobal     ; Global is labelled like a brush (name above), not like a category
+            if (cursorX + (isGlobal ? 0 : barW) + tileSize > rightExtent && cursorX > stripW) {
+                rowY += rowH + tileGap
                 cursorX := stripW
             }
-            labels.Push({text: category, key: items[1].key, x: cursorX, y: rowY})
-            rowContentH := Max(rowContentH, labelH)
-            tileOffsetY := labelH
+            if (!isGlobal) {
+                labels.Push({text: category, key: items[1].key, x: cursorX, y: rowY + nameH, w: barW, h: tileSize})
+                cursorX += barW
+            }
             for entry in items {
                 if (cursorX + tileSize > rightExtent && cursorX > stripW) {
-                    rowY += rowContentH + tileGap
-                    rowContentH := 0
+                    rowY += rowH + tileGap
                     cursorX := stripW
-                    tileOffsetY := 0
                 }
                 px := cursorX
-                py := rowY + tileOffsetY
+                py := rowY + nameH
                 tiles[entry.key] := {x: px, y: py}
-                hasName := entry.brushName != ""
-                if (hasName)
-                    names.Push({key: entry.key, text: entry.brushName, x: px, y: py + tileSize})
+                if (isGlobal)
+                    names.Push({key: entry.key, text: category, x: px, y: rowY})
+                else if (entry.brushName != "")
+                    names.Push({key: entry.key, text: entry.brushName, x: px, y: rowY})
                 maxX := Max(maxX, px + tileSize)
-                maxY := Max(maxY, py + tileSize + (hasName ? nameH : 0))
-                rowContentH := Max(rowContentH, tileOffsetY + tileSize + (hasName ? nameH : 0))
+                maxY := Max(maxY, py + tileSize)
                 cursorX += colStep
             }
         }
     } else {
-        availableH := mon.b - (originY + labelH)
+        availableH := mon.b - originY
         columnX := stripW
         cursorY := 0
         for category in categories {
             items := groups[category]
-            firstCellH := tileSize + (items[1].brushName != "" ? nameH : 0)
-            if (cursorY + labelH + firstCellH > availableH && cursorY > 0) {
-                columnX += colStep
+            isGlobal := items[1].isGlobal
+            firstCellH := tileSize + ((isGlobal || items[1].brushName != "") ? nameH : 0)
+            if (cursorY + firstCellH > availableH && cursorY > 0) {
+                columnX += barW + colStep
                 cursorY := 0
             }
-            labels.Push({text: category, key: items[1].key, x: columnX, y: cursorY})
-            tileY := cursorY + labelH
-            for entry in items {
-                hasName := entry.brushName != ""
-                cellH := tileSize + (hasName ? nameH : 0)
+            tileY := cursorY
+            for index, entry in items {
+                hasName := isGlobal || entry.brushName != ""
+                nameOffset := hasName ? nameH : 0
+                cellH := tileSize + nameOffset
                 if (tileY + cellH > availableH) {
-                    columnX += colStep
+                    columnX += barW + colStep
                     tileY := 0
                 }
-                tiles[entry.key] := {x: columnX, y: tileY}
+                px := columnX + barW
+                py := tileY + nameOffset
+                tiles[entry.key] := {x: px, y: py}
+                if (index = 1 && !isGlobal)
+                    labels.Push({text: category, key: entry.key, x: columnX, y: py, w: barW, h: tileSize})
                 if (hasName)
-                    names.Push({key: entry.key, text: entry.brushName, x: columnX, y: tileY + tileSize})
-                maxX := Max(maxX, columnX + tileSize)
+                    names.Push({key: entry.key, text: isGlobal ? category : entry.brushName, x: px, y: tileY})
+                maxX := Max(maxX, px + tileSize)
                 maxY := Max(maxY, tileY + cellH)
                 tileY += cellH + tileGap
             }
@@ -5412,8 +5454,8 @@ BuildBigStickyPositions(groups, categories, layout, originX, originY, mon
 
 HideBigStickyGroup()
 {
-    global BigStickyWindows, BigStickyDots, BigStickyLabelGui, BigStickyCommandGui
-    global BigStickyHoverTipVisible, BigStickyHoverActionTipVisible, BigStickyHoverKey, BigStickyHoverAction
+    global BigStickyWindows, BigStickyDots, BigStickyLabelGui, BigStickyCommandGui, BigStickyLabelWindows
+    global BigStickyHoverTipVisible, BigStickyZDirty, BigStickyHoverActionTipVisible, BigStickyHoverKey, BigStickyHoverAction
     global MiniPadVisible
     if (IsBigStickyGestureActive())
         return          ; never hide the pads (or destroy the drag guard) while one is being dragged
@@ -5432,6 +5474,9 @@ HideBigStickyGroup()
         try surface.gui.Hide()
     for key, dot in BigStickyDots
         try dot.gui.Hide()
+    for id, lbl in BigStickyLabelWindows
+        try lbl.Hide()
+    BigStickyZDirty := true
     if IsObject(BigStickyLabelGui)
         try BigStickyLabelGui.Hide()
     if IsObject(BigStickyCommandGui)
@@ -5747,11 +5792,7 @@ RefreshStickyTileRow()
         transparentColor := GetStickyTileTransparentColor(entries)
         palette.BackColor := transparentColor
         palette.SetFont(Format("s{} Bold", UiFont(9)), "Segoe UI")
-        for label in labelPositions {
-            labelCtrl := palette.Add("Text", Format("x{} y{} w{} h{} Center +0x200 +0x100 c{} Background{}"
-                , label.x, label.y, label.w, ui.titleH, label.foreground, label.background), label.text)
-            StickyLabelControls[labelCtrl.Hwnd] := true
-        }
+        ; (category and brush-name labels are not controls any more: see the label windows below)
         for position in tilePositions {
             entry := position.entry
             tileText := entry.HasOwnProp("label") ? entry.label : ""
@@ -5761,13 +5802,6 @@ RefreshStickyTileRow()
             StickyTilePositions[entry.key] := {x: position.x, y: position.y
                 , indicatorAboveName: position.indicatorAboveName}
         }
-        for nm in namePositions {
-            nameCtrl := palette.Add("Text", Format("x{} y{} w{} h{} Center +0x200 +0x4000 +0x80 +0x100 cFFFFFF BackgroundTrans"
-                , nm.x, nm.y, nm.w, nameH), nm.text)
-            ;nameCtrl.SetFont("s8 Norm", "Segoe UI")
-			nameCtrl.SetFont(Format("s{} Norm q3", UiFont(8)), "Segoe UI")
-            StickyLabelControls[nameCtrl.Hwnd] := nm.key   ; the brush name also gives the tooltip
-        }
         StickyUnderlineTop := palette.Add("Text", Format("x0 y0 w{} h{} BackgroundFFFFFF Hidden", tileSize, ui.underlineH))
         StickyUnderlineBottom := palette.Add("Text", Format("x0 y0 w{} h{} Background454545 Hidden", tileSize, ui.underlineH))
         StickyUnderlineShownKey := ""
@@ -5776,19 +5810,23 @@ RefreshStickyTileRow()
         StickyTileSignature := signature
     }
 
+    ; Labels (categories and brush names): one capsule window each (LabelWindow.ahk), drawn with its
+    ; text and placed right behind the palette. The window is what the mouse handlers see.
     wantedNameBackgrounds := Map()
+    for index, label in labelPositions {
+        id := "cat|" . index
+        wantedNameBackgrounds[id] := true
+        labelGui := GetStickyLabelWindow(id)
+        ShowLabelWindow(labelGui, StickyTileX + label.x, StickyTileY + label.y, label.w, ui.titleH
+            , label.text, false, label.text != "Global")      ; Global: like a brush name, not a category
+        StickyLabelControls[labelGui.Hwnd] := true
+    }
     for nm in namePositions {
-        key := nm.key
-        wantedNameBackgrounds[key] := true
-        if !StickyNameBackgroundGuis.Has(key) {
-            bgGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000020")
-            bgGui.BackColor := "454545"
-            WinSetTransparent(128, bgGui.Hwnd)
-            StickyNameBackgroundGuis[key] := bgGui
-        }
-        bgGui := StickyNameBackgroundGuis[key]
-        bgGui.Show(Format("NoActivate x{} y{} w{} h{}"
-            , StickyTileX + nm.x, StickyTileY + nm.y, nm.w, nameH))
+        id := "name|" . nm.key
+        wantedNameBackgrounds[id] := true
+        labelGui := GetStickyLabelWindow(id)
+        ShowLabelWindow(labelGui, StickyTileX + nm.x, StickyTileY + nm.y, nm.w, nameH, nm.text)
+        StickyLabelControls[labelGui.Hwnd] := nm.key   ; the brush name also gives the tooltip
     }
     removedNameBackgrounds := []
     for key, bgGui in StickyNameBackgroundGuis {
@@ -5796,7 +5834,9 @@ RefreshStickyTileRow()
             removedNameBackgrounds.Push(key)
     }
     for key in removedNameBackgrounds {
-        StickyNameBackgroundGuis[key].Destroy()
+        removedGui := StickyNameBackgroundGuis[key]
+        try StickyLabelControls.Delete(removedGui.Hwnd)
+        DestroyLabelWindow(removedGui)
         StickyNameBackgroundGuis.Delete(key)
     }
 
@@ -5805,10 +5845,19 @@ RefreshStickyTileRow()
         if wantedNameBackgrounds.Has(key)
             if !DllCall("user32\SetWindowPos", "Ptr", bgGui.Hwnd, "Ptr", StickyTileGui.Hwnd
                 , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13, "Int")
-                throw Error("Could not place the translucent brush-name background behind the Sticky palette.")
+                throw Error("Could not place a label behind the Sticky palette.")
     }
     UpdateStickyUnderline()
     ShowMiniPad(StickyTileX + padShiftX, StickyTileY)
+}
+
+GetStickyLabelWindow(id)
+{
+    global StickyNameBackgroundGuis
+
+    if !StickyNameBackgroundGuis.Has(id)
+        StickyNameBackgroundGuis[id] := CreateLabelWindow(false)
+    return StickyNameBackgroundGuis[id]
 }
 
 BuildMiniStickyClusters(categoryEntries, nameY, perCluster := 8, tilesTopY := 14, compactUnnamed := false)
@@ -5906,10 +5955,8 @@ DestroyStickyTileGui()
     global StickyUnderlineTop, StickyUnderlineBottom, StickyUnderlineShownKey
 
     HideMiniPad()
-    for key, bgGui in StickyNameBackgroundGuis {
-        try bgGui.Hide()
-        try bgGui.Destroy()
-    }
+    for key, bgGui in StickyNameBackgroundGuis
+        DestroyLabelWindow(bgGui)
     StickyNameBackgroundGuis := Map()
     if IsObject(StickyTileGui) {
         try StickyTileGui.Hide()
@@ -5998,7 +6045,7 @@ MeasureStickyCategoryLabelWidth(text)
         if (!DllCall("gdi32\GetTextExtentPoint32W", "Ptr", screenDC, "Str", text
             , "Int", StrLen(text), "Ptr", size, "Int"))
             throw Error("Could not measure the Sticky category label text.")
-        width := Max(UiS(30), NumGet(size, 0, "Int") + UiS(8))
+        width := Max(UiS(36), NumGet(size, 0, "Int") + UiS(20))     ; + the two rounded ends
         widthCache[cacheKey] := width
         return width
     } finally {
@@ -7494,6 +7541,84 @@ SyncDotColor()
     RaiseMiniPadDot()
 }
 
+; ---- Pipette ---------------------------------------------------------------------------------------
+; Alt + click on a Sticky (Mini tile, Big pad or its labels) or on Global: the CURRENT brush is dipped in
+; that paint. Only the paint is copied (color, water, opacity); the brush stays the same, with its own
+; size and behaviour. Nothing else is touched: the selection of Stickies is not changed.
+; "Water" and "Opacity" are the same two controls (spinboxWater / spinboxOpacity) in every category, even
+; if oils call them Oiliness and Loading. A tool that has no Water field (pencil, pastel, airbrush, marker)
+; simply ignores the water: WriteBrushValues only writes the fields that exist.
+; Alt + click = pipette. It runs once the double-click delay has passed without a second click, because
+; Alt + double click on the same Sticky is the DELETE gesture and must not be preceded by a pipette.
+; The second click of a double click calls CancelPendingPipette() (three places: Mini press, Big press and
+; the system double-click message). A later Alt + click on another Sticky replaces the pending one.
+SchedulePipette(key)
+{
+    global PipettePendingKey
+
+    PipettePendingKey := key
+    SetTimer RunPendingPipette, -(DllCall("GetDoubleClickTime", "UInt") + 40)
+}
+
+CancelPendingPipette()
+{
+    global PipettePendingKey
+
+    PipettePendingKey := ""
+    SetTimer RunPendingPipette, 0
+}
+
+RunPendingPipette()
+{
+    global PipettePendingKey
+
+    key := PipettePendingKey
+    PipettePendingKey := ""
+    if (key = "")
+        return
+    PipetteStickyToCurrentBrush(key, GetNavWindowHwnd())
+}
+
+PipetteStickyToCurrentBrush(key, hwnd)
+{
+    global StickyColors, StickyBrushValues, StickyGlobalTileKey
+    global GlobalColor, GlobalWater, GlobalOpacity
+    global RecallDepth, RecallSerial
+
+    if (RecallDepth > 0)                          ; a recall or another pipette is running
+        return
+    RecallDepth += 1
+    try {
+        water := 0, opacity := -1
+        if (key = StickyGlobalTileKey) {
+            color := GlobalColor, water := GlobalWater, opacity := GlobalOpacity
+        } else {
+            if (!StickyColors.Has(key))
+                return
+            color := StickyColors[key]
+            if (StickyBrushValues.Has(key)) {
+                water := StickyBrushValues[key].water
+                opacity := StickyBrushValues[key].opacity
+            }
+        }
+
+        ; The paint only needs the color / opacity / water fields of the current tool, not a brush recognized
+        ; by the Sticky logic. When the tool has no color field, ApplyStickyColor says so.
+        brush := GetCurrentBrushInfo(hwnd, true)
+        target := IsObject(brush) ? brush : {name: "the current tool", category: ""}
+        if (!ApplyStickyColor(target, color))
+            return
+        if (opacity >= 0)
+            WriteBrushValues(water, opacity)      ; looks up the fields of the current tool; water 0 = not written
+    } catch as err {
+        ShowOSD("Pipette: " . err.Message, 3500)
+    } finally {
+        RecallDepth := Max(0, RecallDepth - 1)
+        RecallSerial += 1
+        SetTimer RefreshStickySyncLight, -1
+    }
+}
+
 ApplyStickyColor(brush, color)
 {
     global HexEl, PureColor
@@ -7876,7 +8001,7 @@ ShowMiniPad(x, y)
         return
     }
     if (moved) {
-        surface.gui.Move(padX, padY)
+        surface.gui.Move(padX - surface.margin, padY - surface.margin)
         surface.gui.Show("NoActivate")
     }
 
@@ -8110,6 +8235,19 @@ ShowOSD(Text, Duration := 2000)
     PlaceOSD(MyGui)
     if (Duration > 0)
         SetTimer HideOSD, -Duration
+    KeepOsdOnTop()
+    SetTimer KeepOsdOnTop, 100            ; the other overlays are raised from time to time: stay above them
+}
+
+KeepOsdOnTop()
+{
+    global MyGui
+    if (!IsObject(MyGui)) {
+        SetTimer KeepOsdOnTop, 0
+        return
+    }
+    try DllCall("SetWindowPos", "Ptr", MyGui.Hwnd, "Ptr", -1
+        , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
 }
 
 PlaceOSD(g, offset := 25)
@@ -8143,6 +8281,7 @@ PlaceOSD(g, offset := 25)
 HideOSD()
 {
     global MyGui
+    SetTimer KeepOsdOnTop, 0
     if (IsObject(MyGui)) {
         MyGui.Hide()
         MyGui := ""
