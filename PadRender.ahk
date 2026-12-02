@@ -576,6 +576,116 @@ BuildPadShadow(size, margin, file := "", alpha := "", power := "")
     return buf
 }
 
+; =====================================================================
+; Logos (category icons): an SVG with SEVERAL paths, each with its own fill color
+; Same conventions as the other SVG files: absolute M L H V C Z, flattened transforms, no arcs.
+; Paths made of two contours (an outline ring) are filled "alternate" (even-odd), which is what GDI+
+; does by default and what the SVG asks for, so the holes come out right.
+; =====================================================================
+global IconDataCache := Map()           ; file -> parsed logo
+
+; Reads a logo once: {paths: [{ops, color}], minX, minY, width, height} (the box of all its paths).
+GetIconData(file)
+{
+    global IconDataCache
+
+    if IconDataCache.Has(file)
+        return IconDataCache[file]
+    if !FileExist(file)
+        throw Error("Could not find the logo: " . file)
+    source := FileRead(file, "UTF-8")
+    if RegExMatch(source, "i)\btransform\s*=")
+        throw Error("A logo SVG must have flattened transforms: " . file)
+
+    paths := []
+    minX := "", minY := "", maxX := "", maxY := ""
+    pos := 1
+    while RegExMatch(source, "is)<path\b([^>]*)>", &m, pos) {
+        pos := m.Pos + m.Len
+        attrs := m[1]
+        if !RegExMatch(attrs, 'i)(?:^|\s)d\s*=\s*"([^"]*)"', &dm)
+            continue
+        ops := ParseSvgPathOps(dm[1])
+        for op in ops {
+            if (op[1] = "M" || op[1] = "Z")
+                continue
+            index := 2
+            while (index < op.Length) {
+                px := op[index], py := op[index + 1]
+                if (minX = "" || px < minX)
+                    minX := px
+                if (maxX = "" || px > maxX)
+                    maxX := px
+                if (minY = "" || py < minY)
+                    minY := py
+                if (maxY = "" || py > maxY)
+                    maxY := py
+                index += 2
+            }
+        }
+        paths.Push({ops: ops, color: SvgFillColor(attrs)})
+    }
+    if (!paths.Length)
+        throw Error("The logo has no path: " . file)
+    width := maxX - minX, height := maxY - minY
+    if (width <= 0 || height <= 0)
+        throw Error("The logo has no size: " . file)
+    data := {paths: paths, minX: minX, minY: minY, width: width, height: height}
+    IconDataCache[file] := data
+    return data
+}
+
+; "RRGGBB" fill color of a <path> (style fill:rgb(...) or fill:#rrggbb, or a fill="#rrggbb" attribute); black if none.
+SvgFillColor(attrs)
+{
+    if RegExMatch(attrs, "i)fill\s*:\s*rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", &c)
+        return Format("{:02X}{:02X}{:02X}", Min(255, Integer(c[1])), Min(255, Integer(c[2])), Min(255, Integer(c[3])))
+    if RegExMatch(attrs, "i)fill\s*:\s*#([0-9a-f]{6})", &c)
+        return StrUpper(c[1])
+    if RegExMatch(attrs, 'i)\bfill\s*=\s*"#([0-9a-f]{6})"', &c)
+        return StrUpper(c[1])
+    return "000000"
+}
+
+; A GDI+ path (even-odd) from parsed path operations: x' = tx + x * scale, y' = ty + y * scale.
+CreateOpsPath(ops, scale, tx, ty)
+{
+    path := 0
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path, "UInt")
+        , "create a logo path")
+    try {
+        for op in ops {
+            kind := op[1]
+            if (kind = "M") {
+                DllCall("gdiplus\GdipStartPathFigure", "Ptr", path, "UInt")
+            } else if (kind = "L" || kind = "C") {
+                pts := []
+                index := 2
+                while (index < op.Length) {
+                    pts.Push(tx + op[index] * scale, ty + op[index + 1] * scale)
+                    index += 2
+                }
+                if (kind = "L") {
+                    EnsurePadGdipStatus(DllCall("gdiplus\GdipAddPathLine", "Ptr", path
+                        , "Float", pts[1], "Float", pts[2], "Float", pts[3], "Float", pts[4]
+                        , "UInt"), "add a logo line")
+                } else {
+                    EnsurePadGdipStatus(DllCall("gdiplus\GdipAddPathBezier", "Ptr", path
+                        , "Float", pts[1], "Float", pts[2], "Float", pts[3], "Float", pts[4]
+                        , "Float", pts[5], "Float", pts[6], "Float", pts[7], "Float", pts[8]
+                        , "UInt"), "add a logo curve")
+                }
+            } else {
+                DllCall("gdiplus\GdipClosePathFigure", "Ptr", path, "UInt")
+            }
+        }
+        return path
+    } catch as err {
+        DllCall("gdiplus\GdipDeletePath", "Ptr", path, "UInt")
+        throw err
+    }
+}
+
 EnsurePadGdipStatus(status, action)
 {
     if (status != 0)

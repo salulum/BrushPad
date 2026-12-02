@@ -311,6 +311,15 @@ global BigStickyHoverActionTipVisible := false
 global BigStickyMsgTick := 0
 global BigStickyPressTick := 0
 global LastObservedBrushKey := ""
+global StickyHoldActive := false        ; a held key switched to another tool: the sticky / Global is kept meanwhile
+global StickyHoldBrushKey := ""         ; the brush before the hold (the one Rebelle gives back at the release)
+global StickyHoldTempKey := ""          ; the temporary tool seen during the hold
+global StickyHoldIncludeModifiers := false  ; true: Alt / Shift / Ctrl / Win held down also count as a "hold"
+global StickyHoldReleasedTick := 0      ; when the held key was released while the brush was still another one
+global StickyHoldGraceMs := 1000        ; Rebelle needs a moment to give the brush back after the release
+global StickyHoldDebug := false         ; true: an OSD tells what the hold logic does (to find out why a sticky is lost)
+global LeftSticky := ""                 ; the sticky just left because the tool / brush changed: {key, preview, tick}
+global LeftStickyMaxAgeMs := 0          ; how long it can be taken back (0 = no limit)
 global StickyPickerGui := ""
 global StickyPickerList := ""
 global StickyPickerImageList := 0
@@ -1092,6 +1101,7 @@ StoreStickyBrush(brush, color, groupName, fullName := "", location := "", sticky
     }
     StickyBrushValues[stickyId] := {water: water, opacity: opacity}
     ActiveStickyKey := stickyId
+    ClearLeftSticky()
     ActiveStickyByBrush[brush.key] := stickyId
     LastObservedBrushKey := brush.key
     SaveStickyPresets()
@@ -2929,6 +2939,7 @@ RecallStickyBrush(key, hwnd, forceBrushSelect := false)
             ? CachedBrushPanelHwnd : hwnd
         Critical "On"
         ActiveStickyKey := key
+        ClearLeftSticky()
         BrushListLastSource := "favorite"
         LastRecallTick := A_TickCount
         SetMiniPadSource(key)
@@ -3595,6 +3606,7 @@ SelectGlobalSticky()
     ReturnGlobalColor := ""
     SpreadExitColor := ""
     ActiveStickyKey := ""
+    ClearLeftSticky()
     if IsObject(CachedBrushInfo)
         LastObservedBrushKey := CachedBrushInfo.key
     RefreshStickyTileRow()
@@ -3997,6 +4009,7 @@ DeleteStickyTile(key, showMessage := true)
     if (StickyBrushValues.Has(key))
         StickyBrushValues.Delete(key)
 
+    ForgetLeftSticky(key)
     wasActive := ActiveStickyKey = key
     if (wasActive) {
         ActiveStickyKey := ""
@@ -4975,7 +4988,7 @@ TrackBigStickyInfluence()
     global BigInfluenceKey, BigInfluenceOrigin, BigInfluenceColor, BigInfluenceMix
     global BigInfluenceStartX, BigInfluenceMoved, BigInfluenceLastRate
     global BigInfluenceDeadZone, BigInfluenceSpan, BigInfluenceCurve
-    global PipettePendingKey, BigStickyDots, DotDiameter, DotOuterWidth
+    global PipettePendingKey, BigStickyWindows
 
     if (BigInfluenceKey = "") {
         SetTimer TrackBigStickyInfluence, 0
@@ -5003,10 +5016,10 @@ TrackBigStickyInfluence()
     mix := MixInfluenceColors(BigInfluenceOrigin, BigInfluenceColor, rate)
     BigInfluenceMix := mix
     ShowBigStickyInfluencePreview(BigInfluenceKey, mix)
-    if BigStickyDots.Has(BigInfluenceKey) {
-        dot := BigStickyDots[BigInfluenceKey]
+    if BigStickyWindows.Has(BigInfluenceKey) {
+        surface := BigStickyWindows[BigInfluenceKey]
         ToolTip("Influence " . Round(rate * 100) . " %"
-            , Integer(dot.centerX) - 40, Integer(dot.centerY) + DotDiameter // 2 + DotOuterWidth + 6)
+            , surface.x + surface.size // 2 - 40, surface.y + surface.size + 6)
     }
 }
 
@@ -5518,14 +5531,19 @@ RefreshBigStickyGroupCore()
         groups[category] := ordered
     }
     categories := []
-    if groups.Has("Global")
+    if (groups.Has("Global"))
         categories.Push("Global")
-    if groups.Has("Watercolor")
-        categories.Push("Watercolor")
-    if groups.Has("Ink")
-        categories.Push("Ink")
+
+    for category in ["Oil", "ExpressOil", "Watercolor", "Ink", "Pencil", "Pastel", "Marker", "Airbrush"] {
+        if (groups.Has(category))
+            categories.Push(category)
+    }
+
     for category, items in groups {
-        if (category != "Global" && category != "Watercolor" && category != "Ink")
+        if (category != "Global"
+            && category != "Oil" && category != "ExpressOil" && category != "Watercolor"
+            && category != "Ink" && category != "Pencil" && category != "Pastel"
+            && category != "Marker" && category != "Airbrush")
             categories.Push(category)
     }
 
@@ -5626,8 +5644,12 @@ RefreshBigStickyGroupCore()
         id := "cat|" . position.text
         activeLabels[id] := true
         lbl := GetBigStickyLabelWindow(id)
-        ShowLabelWindow(lbl, BigStickyX + position.x, BigStickyY + position.y, position.w, position.h
-            , GetStickyCategoryInitial(position.text), true, true)
+        ; a logo file for this category replaces the bar; without one, the bar with the initial stays
+        logoFile := GetCategoryLogoFile(position.text)
+        if (logoFile = "" || !ShowLogoWindow(lbl, BigStickyX + position.x, BigStickyY + position.y
+            , position.w, position.h, logoFile))
+            ShowLabelWindow(lbl, BigStickyX + position.x, BigStickyY + position.y, position.w, position.h
+                , GetStickyCategoryInitial(position.text), true, true)
         BigStickyLabels[lbl.Hwnd] := position.key
     }
     for position in layoutData.names {
@@ -5837,6 +5859,7 @@ RefreshStickyTileRow()
     global StickyDisplayMode, MiniStickyLayout
     global StickyColors, StickyBrushInfo, StickyBrushValues
     global StickyTileGui, StickyTileControls, StickyLabelControls, StickyTileSignature
+    global CategoryLogoHeight, CategoryLogoTopPercentMini, CategoryLogoWidthMini, CategoryLogoGapMini
     global StickyNameBackgroundGuis
     global StickyTileX, StickyTileY, StickyTileAnchorMon, StickyTileSavedRelX, StickyTileSavedRelY
     global StickyGlobalTileKey, GlobalColor
@@ -5924,11 +5947,15 @@ RefreshStickyTileRow()
     maxWidth := mon.r - mon.l
     monH := mon.b - mon.t
     categoryLabelWidths := Map()
+    categoryLogoFiles := Map()
     labelGap := ui.labelGap
     groupGap := ui.groupGap
     clusterGap := ui.clusterGap
     clusterH := ui.clusterH         ; name band + 2 Sticky rows (underline included)
-    rowStep := ui.rowStep
+    miniLogoHeight := UiS(CategoryLogoHeight)
+    miniLogoWidth := UiS(CategoryLogoWidthMini)
+    miniLogoGap := UiS(CategoryLogoGapMini)
+    rowStep := Max(clusterH, miniLogoHeight) + UiS(6)
     nameY := ui.nameY
     brushNameY := 0
     nameH := ui.nameH
@@ -5942,18 +5969,28 @@ RefreshStickyTileRow()
     orderedCategories := []
     if (groups.Has("Global"))
         orderedCategories.Push("Global")
-    if (groups.Has("Watercolor"))
-        orderedCategories.Push("Watercolor")
-    if (groups.Has("Ink"))
-        orderedCategories.Push("Ink")
-    for category, groupEntries in groups {
-        if (category != "Global" && category != "Watercolor" && category != "Ink")
+
+    for category in ["Oil", "ExpressOil", "Watercolor", "Ink", "Pencil", "Pastel", "Marker", "Airbrush"] {
+        if (groups.Has(category))
             orderedCategories.Push(category)
     }
+
+    for category, groupEntries in groups {
+        if (category != "Global"
+            && category != "Oil" && category != "ExpressOil" && category != "Watercolor"
+            && category != "Ink" && category != "Pencil" && category != "Pastel"
+            && category != "Marker" && category != "Airbrush")
+            orderedCategories.Push(category)
+    }
+
     for category in orderedCategories {
         labelStyle := GetStickyTileCategoryStyle(category)
         categoryLabelWidths[category] := MeasureStickyCategoryLabelWidth(labelStyle.text)
+        categoryLogoFiles[category] := GetCategoryLogoFile(category)
+        signature .= "|MiniLogo:" . category . ":" . categoryLogoFiles[category]
     }
+    signature .= "|MiniLogoHeight:" . miniLogoHeight
+    signature .= "|MiniLogoWidth:" . miniLogoWidth . "|MiniLogoGap:" . miniLogoGap
 
     tilePositions := []
     labelPositions := []
@@ -5977,57 +6014,98 @@ RefreshStickyTileRow()
     signature .= "|Pad:" . MiniPadSize
 
     if (layout = "Vertical") {
-        ; Categories one under the other: title centered on the column, then the clusters.
-        ; Global: its sticky sits right under its title.
+        ; Categories one under the other. A category logo sits left of its first cluster;
+        ; categories without a logo keep the existing title above the clusters.
         titleH := ui.titleH
         titleGap := ui.titleGap
         categorySpacing := ui.categorySpacing
         verticalClusterGap := ui.vClusterGap
         categoryClusters := Map()
+        categoryClusterWidths := Map()
         colWidth := ui.colMin
         for category in orderedCategories {
-            colWidth := Max(colWidth, categoryLabelWidths[category])
             categoryClusters[category] := BuildMiniStickyClusters(groups[category], nameY, 8, nameH, true)
+            clusterColumnW := ui.colMin
             for cluster in categoryClusters[category]
-                colWidth := Max(colWidth, cluster.w)
+                clusterColumnW := Max(clusterColumnW, cluster.w)
+            categoryClusterWidths[category] := clusterColumnW
+            if (categoryLogoFiles[category] != "")
+                colWidth := Max(colWidth, miniLogoWidth + miniLogoGap + clusterColumnW)
+            else
+                colWidth := Max(colWidth, Max(categoryLabelWidths[category], clusterColumnW))
         }
         x := 0
         y := 0
         for category in orderedCategories {
             isGlobal := (category = "Global")
+            logoFile := categoryLogoFiles[category]
+            hasLogo := logoFile != ""
+            labelW := hasLogo ? miniLogoWidth : categoryLabelWidths[category]
+            clusterColumnW := categoryClusterWidths[category]
+            categoryGroupW := hasLogo ? labelW + miniLogoGap + clusterColumnW : 0
+            categoryGroupX := x
+            if (hasLogo)
+                categoryGroupX := x + ((colWidth - categoryGroupW) // 2)
             needLabel := true
             for cluster in categoryClusters[category] {
-                blockH := (isGlobal ? tileSize + ui.tileBelow : cluster.h + verticalClusterGap)
-                    + (needLabel ? titleH + titleGap : 0)
+                if (hasLogo)
+                    blockH := (needLabel ? Max(cluster.h, miniLogoHeight) : cluster.h) + verticalClusterGap
+                else
+                    blockH := (isGlobal ? tileSize + ui.tileBelow : cluster.h + verticalClusterGap)
+                        + (needLabel ? titleH + titleGap : 0)
+                logoSlotUsed := false
+                logoSlotH := cluster.h
                 if (y > 0 && y + blockH > monH - padOffY) {
                     x += colWidth + groupGap
                     y := 0
+                    categoryGroupX := x
+                    if (hasLogo)
+                        categoryGroupX := x + ((colWidth - categoryGroupW) // 2)
                     needLabel := true
                 }
                 if (needLabel) {
                     labelStyle := GetStickyTileCategoryStyle(category)
-                    labelW := categoryLabelWidths[category]
-                    labelPositions.Push({x: x + (colWidth - labelW) // 2, y: y, w: labelW, text: labelStyle.text
-                        , background: labelStyle.background, foreground: labelStyle.foreground})
-                    y += titleH + titleGap
+                    if (hasLogo) {
+                        logoSlotH := Max(cluster.h, miniLogoHeight)
+                        logoY := y + (logoSlotH - miniLogoHeight) // 2
+                        logoSlotUsed := true
+                        labelPositions.Push({category: category, logoFile: logoFile
+                            , x: categoryGroupX, y: logoY, w: labelW, h: miniLogoHeight
+                            , text: labelStyle.text, background: labelStyle.background
+                            , foreground: labelStyle.foreground})
+                        clusterY := y + (logoSlotH - cluster.h) // 2
+                    } else {
+                        labelPositions.Push({category: category, logoFile: ""
+                            , x: x + (colWidth - labelW) // 2, y: y, w: labelW, h: titleH, text: labelStyle.text
+                            , background: labelStyle.background, foreground: labelStyle.foreground})
+                        y += titleH + titleGap
+                        clusterY := y
+                    }
                     needLabel := false
+                } else {
+                    clusterY := y
                 }
                 if (isGlobal) {
                     for t in cluster.tiles
-                        tilePositions.Push({entry: t.entry, x: x + (colWidth - tileSize) // 2, y: y
+                        tilePositions.Push({entry: t.entry, x: x + (colWidth - tileSize) // 2, y: clusterY
                             , indicatorAboveName: false})
-                    paletteH := Max(paletteH, y + tileSize + ui.tileBelow)
-                    y += tileSize + ui.tileBelow
+                    paletteH := Max(paletteH, clusterY + tileSize + ui.tileBelow)
+                    y := clusterY + tileSize + ui.tileBelow
                 } else {
-                    clusterX := x + (colWidth - cluster.w) // 2      ; centered like the title
+                    if (hasLogo)
+                        clusterX := categoryGroupX + labelW + miniLogoGap
+                    else
+                        clusterX := x + ((colWidth - cluster.w) // 2)
                     for t in cluster.tiles
-                        tilePositions.Push({entry: t.entry, x: clusterX + t.x, y: y + t.y
+                        tilePositions.Push({entry: t.entry, x: clusterX + t.x, y: clusterY + t.y
                             , indicatorAboveName: t.indicatorAboveName})
                     if (cluster.name != "")
                         namePositions.Push({key: cluster.tiles[1].entry.key, text: cluster.name
-                            , x: clusterX, y: y + brushNameY, w: cluster.w})
-                    paletteH := Max(paletteH, y + cluster.h)
-                    y += cluster.h + verticalClusterGap
+                            , x: clusterX, y: clusterY + brushNameY, w: cluster.w})
+                    paletteH := Max(paletteH, clusterY + cluster.h)
+                    if (logoSlotUsed)
+                        paletteH := Max(paletteH, y + logoSlotH)
+                    y := y + (logoSlotUsed ? logoSlotH : cluster.h) + verticalClusterGap
                 }
                 paletteW := Max(paletteW, x + colWidth)
             }
@@ -6045,8 +6123,9 @@ RefreshStickyTileRow()
                     x := 0
                 }
                 labelStyle := GetStickyTileCategoryStyle(category)
-                labelPositions.Push({x: x + (globalW - labelW) // 2
-                    , y: row * rowStep + brushNameY, w: labelW, text: labelStyle.text
+                labelPositions.Push({category: category, logoFile: ""
+                    , x: x + (globalW - labelW) // 2
+                    , y: row * rowStep + brushNameY, w: labelW, h: ui.titleH, text: labelStyle.text
                     , background: labelStyle.background, foreground: labelStyle.foreground})
                 for entry in groups[category]
                     tilePositions.Push({entry: entry
@@ -6057,11 +6136,15 @@ RefreshStickyTileRow()
                 continue
             }
 
+            logoFile := categoryLogoFiles[category]
+            hasLogo := logoFile != ""
+            categorySlotW := hasLogo ? miniLogoWidth : labelW
+            categorySlotGap := hasLogo ? miniLogoGap : labelGap
             clusters := BuildMiniStickyClusters(groups[category], nameY, 100000, nameH)
             needLabel := true
             for cluster in clusters {
                 Loop {
-                    start := needLabel ? x + labelW + labelGap : x
+                    start := needLabel ? x + categorySlotW + categorySlotGap : x
                     if (x = 0 || start + cluster.w <= maxWidth - padOffX)
                         break
                     row += 1
@@ -6070,11 +6153,13 @@ RefreshStickyTileRow()
                 }
                 if (needLabel) {
                     labelStyle := GetStickyTileCategoryStyle(category)
-                    labelPositions.Push({x: x, y: row * rowStep + brushNameY, w: labelW, text: labelStyle.text
+                    labelPositions.Push({category: category, logoFile: logoFile
+                        , x: x, y: row * rowStep + brushNameY, w: categorySlotW
+                        , h: hasLogo ? miniLogoHeight : ui.titleH, text: labelStyle.text
                         , background: labelStyle.background, foreground: labelStyle.foreground})
-                    start := x + labelW + labelGap
+                    start := x + categorySlotW + categorySlotGap
                     needLabel := false
-                    paletteW := Max(paletteW, x + labelW)
+                    paletteW := Max(paletteW, x + categorySlotW)
                 }
                 baseY := row * rowStep
                 for t in cluster.tiles
@@ -6088,7 +6173,7 @@ RefreshStickyTileRow()
             }
             x += groupGap - clusterGap
         }
-        paletteH := row * rowStep + clusterH
+        paletteH := row * rowStep + Max(clusterH, miniLogoHeight)
     }
 
     ; Vertical layout: the pad block and the palette content are centered on each other
@@ -6159,15 +6244,18 @@ RefreshStickyTileRow()
         StickyTileSignature := signature
     }
 
-    ; Labels (categories and brush names): one capsule window each (LabelWindow.ahk), drawn with its
-    ; text and placed right behind the palette. The window is what the mouse handlers see.
+    ; Category logos or fallback capsules, and brush-name capsules, are separate label windows.
     wantedNameBackgrounds := Map()
     for index, label in labelPositions {
         id := "cat|" . index
         wantedNameBackgrounds[id] := true
         labelGui := GetStickyLabelWindow(id)
-        ShowLabelWindow(labelGui, StickyTileX + label.x, StickyTileY + label.y, label.w, ui.titleH
-            , label.text, false, label.text != "Global")      ; Global: like a brush name, not a category
+        shownLogo := label.logoFile != "" && ShowLogoWindow(labelGui
+            , StickyTileX + label.x, StickyTileY + label.y, label.w, label.h
+            , label.logoFile, CategoryLogoTopPercentMini)
+        if (!shownLogo)
+            ShowLabelWindow(labelGui, StickyTileX + label.x, StickyTileY + label.y, label.w, ui.titleH
+                , label.text, false, label.text != "Global")  ; Global: like a brush name, not a category
         StickyLabelControls[labelGui.Hwnd] := true
     }
     for nm in namePositions {
@@ -6600,6 +6688,7 @@ ExitStickyAfterBrushCategoryClick()
     }
 
     ActiveStickyKey := ""
+    ClearLeftSticky()
     StickySequenceActive := false
     GlobalTileSelected := false
     ReturnGlobalColor := ""
@@ -7687,6 +7776,7 @@ SyncDotColor()
     global LastBrushCheck, LastBrushSearch, BrushReadFailed, LastCmdBrushKnown
     global StickyBrushValues, ActiveStickyKey, GlobalColor
     global BigStickyPreviewColors, BigStickyAutoSaveActiveColor, SpreadExitColor, StickyDisplayMode
+    global StickyHoldActive, StickyHoldBrushKey, StickyHoldTempKey, StickyHoldReleasedTick, StickyHoldGraceMs
 
     if (!WinActive("ahk_group " . NavWinExe) || XYGestureActive || IsPointerButtonDown()
         || IsBigStickyGestureActive() || RecallDepth > 0)
@@ -7782,23 +7872,62 @@ SyncDotColor()
 
     if (RecallDepth > 0 || RecallSerial != startSerial)
         return
+    ; A key held down in Rebelle switched to another tool (eraser...): the sticky / Global was kept.
+    ; Settle it now: back on the original brush = nothing was lost; key released but still another
+    ; brush for a while = it was a real change, leave the sticky as usual.
+    if (StickyHoldActive && IsObject(brush)) {
+        if (LastObservedBrushKey != StickyHoldTempKey) {
+            StickyHoldActive := false
+            StickyHoldLog("hold cancelled (another action took over)")
+        } else if (brush.key = StickyHoldBrushKey) {
+            StickyHoldActive := false
+            LastObservedBrushKey := brush.key
+            StickyHoldLog("back on the original brush: sticky kept")
+        } else if (IsStickyHoldKeyDown()) {
+            StickyHoldReleasedTick := 0
+        } else if (StickyHoldReleasedTick = 0) {
+            StickyHoldReleasedTick := A_TickCount       ; released: wait, Rebelle may not have given the brush back yet
+        } else if (A_TickCount - StickyHoldReleasedTick > StickyHoldGraceMs) {
+            StickyHoldActive := false
+            StickyHoldLog("key released, still another brush: sticky left")
+            GlobalTileSelected := false
+            if (ActiveStickyKey != "" && StickyColors.Has(ActiveStickyKey))
+                LeaveActiveSticky(brush)
+            RefreshStickyTileRow()
+        }
+    }
     originalSelected := IsObject(brush) && ActiveStickyKey != "" && StickyColors.Has(ActiveStickyKey)
         && brush.HasOwnProp("nameSource") && brush.nameSource = "list" && A_TickCount - LastRecallTick > 2000
     if (IsObject(brush) && (brush.key != LastObservedBrushKey || originalSelected)) {
+        previousBrushKey := LastObservedBrushKey
         LastObservedBrushKey := brush.key
-        GlobalTileSelected := false     ; the brush changed: no explicit global mode anymore
-
-        if (ActiveStickyKey != "" && StickyColors.Has(ActiveStickyKey)) {
-            ActiveStickyKey := ""
-            SpreadExitColor := ""
-            TryReadCurrentHex(&SpreadExitColor)
-            if (!SpreadStickyColorEnabled && ReturnGlobalColor != "")
-                ApplyReturnGlobalColor(brush, ReturnGlobalColor)
-            StickySequenceActive := false
-            ReturnGlobalColor := ""
+        ; NOT excluded for a brush taken from the list: a temporary tool (eraser...) is exactly that
+        holdable := (ActiveStickyKey != "" && StickyColors.Has(ActiveStickyKey)) || GlobalTileSelected
+        refresh := true
+        if (holdable && (StickyHoldActive || IsStickyHoldKeyDown())) {
+            ; temporary tool (a key is held): keep the sticky / Global, do not touch Rebelle's color
+            if (!StickyHoldActive) {
+                StickyHoldActive := true
+                StickyHoldBrushKey := previousBrushKey
+                StickyHoldReleasedTick := 0
+                StickyHoldLog("key held: sticky kept (tool " . brush.key . ")")
+            }
+            StickyHoldTempKey := brush.key
+            refresh := (previousBrushKey != brush.key)   ; no refresh at every tick during the hold
+        } else {
+            StickyHoldActive := false
+            GlobalTileSelected := false     ; the brush changed: no explicit global mode anymore
+            if (ActiveStickyKey != "" && StickyColors.Has(ActiveStickyKey)) {
+                StickyHoldLog("brush changed, no key held: sticky left")
+                LeaveActiveSticky(brush)
+            }
         }
-        RefreshStickyTileRow()
+        if (refresh)
+            RefreshStickyTileRow()
     }
+    ; Back on the brush of the sticky we left (e.g. with B after another tool): bring it back as it was
+    if (IsObject(LeftSticky) && IsObject(brush) && ActiveStickyKey = "" && !GlobalTileSelected && !StickyHoldActive)
+        TryReturnToLeftSticky(brush)
     newPureColor := ReadHexColorFast()
     if (RecallDepth > 0 || RecallSerial != startSerial)
         return
@@ -8007,6 +8136,131 @@ ApplyStickyColor(brush, color)
     }
 
     return true
+}
+
+; The memory of the sticky just left is dropped by every deliberate action (recall, new sticky, Global, ...).
+ClearLeftSticky()
+{
+    global LeftSticky
+
+    LeftSticky := ""
+}
+
+ForgetLeftSticky(key)
+{
+    global LeftSticky
+
+    if (IsObject(LeftSticky) && LeftSticky.key = key)
+        LeftSticky := ""
+}
+
+; Back on the brush of the sticky we left (its Favorites copy), e.g. with B after another tool: the sticky
+; comes back as it was left. The color is written again (leaving put the Global color into Rebelle).
+TryReturnToLeftSticky(brush)
+{
+    global LeftSticky, LeftStickyMaxAgeMs, StickyColors, StickyBrushInfo, ActiveStickyKey, ActiveStickyByBrush
+    global StickySequenceActive, ReturnGlobalColor, GlobalColor, BigStickyPreviewColors
+    global RecallDepth, RecallSerial, LastObservedBrushKey, LastRecallTick
+
+    ls := LeftSticky
+    key := ls.key
+    if (!StickyColors.Has(key) || !StickyBrushInfo.Has(key)
+        || (LeftStickyMaxAgeMs > 0 && A_TickCount - ls.tick > LeftStickyMaxAgeMs)) {
+        LeftSticky := ""
+        return
+    }
+    if (!StickyInfoMatchesBrushKey(StickyBrushInfo[key], brush.key))
+        return
+    if (!brush.HasOwnProp("nameSource") || brush.nameSource != "favorite")
+        return                              ; the anodyne copy (category list) never brings the sticky back
+    if (RecallDepth > 0)
+        return
+
+    LeftSticky := ""
+    color := (ls.preview != "") ? ls.preview : NormalizeStickyHexColor(StickyColors[key])
+    ok := false
+    RecallDepth += 1
+    try {
+        ok := ApplyStickyColor(brush, color)
+    } catch as err {
+        ShowOSD("Could not bring the sticky back: " . err.Message, 3000)
+    } finally {
+        RecallDepth := Max(0, RecallDepth - 1)
+        RecallSerial += 1
+    }
+    if (!ok)
+        return
+    ActiveStickyKey := key
+    if (!StickySequenceActive) {
+        ReturnGlobalColor := GlobalColor
+        StickySequenceActive := true
+    }
+    ActiveStickyByBrush[brush.key] := key
+    SetMiniPadSource(key)
+    LastRecallTick := A_TickCount
+    LastObservedBrushKey := brush.key
+    if (ls.preview != "")
+        BigStickyPreviewColors[key] := ls.preview       ; the split pad is back as it was left
+    SaveStickyPresets()
+    SetTimer RefreshStickyTileRow, -1
+    SetTimer RefreshStickySyncLight, -1
+}
+
+; Debug aid: with StickyHoldDebug := true an OSD tells what the hold logic does.
+StickyHoldLog(text)
+{
+    global StickyHoldDebug
+
+    if (StickyHoldDebug)
+        ShowOSD("Hold: " . text, 2500)
+}
+
+; Leaves the active sticky (the brush really changed): back to the Global color, as before.
+LeaveActiveSticky(brush)
+{
+    global ActiveStickyKey, SpreadExitColor, SpreadStickyColorEnabled, ReturnGlobalColor, StickySequenceActive
+    global LeftSticky, StickyColors, StickyBrushInfo, BigStickyPreviewColors
+
+    leftKey := ActiveStickyKey
+    ActiveStickyKey := ""
+    SpreadExitColor := ""
+    TryReadCurrentHex(&SpreadExitColor)
+    ; Remember how the sticky was left (its edited color, if the pad was split) so that coming back to its
+    ; own brush (the Favorites copy) puts it back as it was. Not for the anodyne copy of the same brush.
+    LeftSticky := ""
+    if (leftKey != "" && StickyColors.Has(leftKey) && StickyBrushInfo.Has(leftKey) && IsObject(brush)
+        && !StickyInfoMatchesBrushKey(StickyBrushInfo[leftKey], brush.key)) {
+        saved := NormalizeStickyHexColor(StickyColors[leftKey])
+        preview := ""
+        if BigStickyPreviewColors.Has(leftKey)
+            preview := NormalizeStickyHexColor(BigStickyPreviewColors[leftKey])
+        else if RegExMatch(SpreadExitColor, "i)^[0-9a-f]{6}$")
+            preview := NormalizeStickyHexColor(SpreadExitColor)
+        if (preview = saved)
+            preview := ""
+        LeftSticky := {key: leftKey, preview: preview, tick: A_TickCount}
+    }
+    if (!SpreadStickyColorEnabled && ReturnGlobalColor != "")
+        ApplyReturnGlobalColor(brush, ReturnGlobalColor)
+    StickySequenceActive := false
+    ReturnGlobalColor := ""
+}
+
+; True while a keyboard key is physically down (mouse buttons never count; Alt / Shift / Ctrl / Win only
+; if StickyHoldIncludeModifiers). Used only at the moment the observed brush changes.
+IsStickyHoldKeyDown()
+{
+    global StickyHoldIncludeModifiers
+
+    Loop 247 {                              ; virtual keys 0x08 .. 0xFE
+        vk := A_Index + 7
+        if (!StickyHoldIncludeModifiers && (vk = 0x10 || vk = 0x11 || vk = 0x12 || vk = 0x5B || vk = 0x5C
+            || (vk >= 0xA0 && vk <= 0xA5)))
+            continue
+        if (DllCall("GetAsyncKeyState", "Int", vk, "Short") & 0x8000)
+            return true
+    }
+    return false
 }
 
 ApplyReturnGlobalColor(brush, color)
