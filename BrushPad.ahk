@@ -56,6 +56,7 @@
 #Include %A_ScriptDir%\PadRender.ahk   ; GDI+ pad rendering + SVG relief
 #Include %A_ScriptDir%\DotWindow.ahk   ; color dot window
 #Include %A_ScriptDir%\LabelWindow.ahk ; labels: capsule, 1 px outline and text
+#Include %A_ScriptDir%\SpectralMix.ahk  ; realistic (paint-like) color mixing for the influence
 
 SetWorkingDir A_ScriptDir
 CoordMode "Mouse", "Screen"
@@ -262,6 +263,7 @@ global BigInfluenceLastRate := -1
 global BigInfluenceDeadZone := 4        ; px of movement before the drag counts (a tap does nothing)
 global BigInfluenceSpan := 1.2          ; drag length for 100 %, in pad widths
 global BigInfluenceCurve := 1.7         ; > 1: finer control for the first values (1 = straight)
+global InfluenceMixModel := "Spectral"  ; "Spectral" = paint-like mix (SpectralMix.ahk); "Linear" = plain blend, to compare
 global MiniInfluenceActive := false     ; the same gesture on the Mini pad
 global MiniInfluenceKey := ""
 global MiniInfluenceOrigin := ""
@@ -5063,13 +5065,22 @@ CommitBigStickyInfluence(key, mix)
     }
 }
 
-; ---- THE CALCULATION: temporary version ------------------------------------------------------------
-; origin, influence: "RRGGBB"; rate: 0 (origin) .. 1 (influence). Returns "RRGGBB".
-; For now a straight blend channel by channel, only there to test the gesture. The realistic mix
-; (subtractive, quantity of paint B added) will replace this function; nothing else changes.
+; ---- THE CALCULATION ---------------------------------------------------------------------------------
+; origin, influence: "RRGGBB"; rate: the quantity of paint B added, 0 (origin only) .. 1 (influence only).
+; Returns "RRGGBB". The two ends come back exactly. Model: see SpectralMix.ahk (Kubelka-Munk).
 MixInfluenceColors(origin, influence, rate)
 {
+    global InfluenceMixModel
+
     rate := Max(0, Min(1, rate))
+    if (InfluenceMixModel = "Linear")
+        return MixInfluenceColorsLinear(origin, influence, rate)
+    return SpectralMixHex(origin, influence, rate)
+}
+
+; Plain blend channel by channel (the first, temporary version): kept to compare with the paint-like mix.
+MixInfluenceColorsLinear(origin, influence, rate)
+{
     a := Integer("0x" . origin), b := Integer("0x" . influence)
     result := 0
     for shift in [16, 8, 0] {
