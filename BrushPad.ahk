@@ -1,4 +1,22 @@
 #Requires AutoHotkey v2.0
+; Add category logos and preserve paint influence when returning from another tool
+; Use Ronald van Wijnen's formula for paint influence
+; Add a basic paint influence formula using Alt-click-drag on a two-color split pad
+; Add rounded pads and labels; category logos still need to be text-free; Alt-click any brush to copy a pad's presets (eventually, pads may not be linked to brushes)
+; Color command buttons gray or blue based on brush category permissions
+; Implement Spread button states in cmd-sticky-mini.svg and add cmd-sticky-mini-alt.svg
+; Center the Sticky settings window on Rebelle's current monitor
+; Add scale list, category labels, and UI scaling for Mini mode
+; Fix typo in command SVG filename
+; Implement the vector command
+; Rename main script to BrushPad and add vector command icon
+; Implement UI scaling
+; Add UI scale configuration, fixed at 100%
+; Stop tracking INI files
+; Simplify INI file ignore rules
+; Ignore generated files and INI files
+; Git usage starts here; the entries above are from Git history.
+; Clean initial version
 ; NMV3_41 fix2: while a Big pad is being dragged (even with a pen, where the physical button state is not reliable)
 ;   the Big group is neither refreshed nor hidden: the pads no longer vanish while the dot keeps following the pointer.
 ; NMV3_41 fix1 (deleting Stickys): the delete shortcut is sent only after a last-moment check that what is selected
