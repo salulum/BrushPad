@@ -752,15 +752,22 @@ FillDropLevelSvg(graphics, paths, hex, size, x, width)
     }
 }
 
-RenderPadSurfaceGdip(surface, tint, newTint := "")
+RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
     global BigStickyBandCount, PadContourColor, PadShapePixelOffset, PadDrawHighlight
 
     EnsurePadGdipStarted()
     tint := NormalizeStickyHexColor(tint)
     newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
-    if (newTint = tint)
+    influenceTint := (influenceTint = "") ? "" : NormalizeStickyHexColor(influenceTint)
+    if (newTint = tint && !(paletteLayout && influenceTint != ""))
         newTint := ""
+    if (!paletteLayout)
+        influenceTint := ""
+    if (newTint = "" && !(paletteLayout && influenceTint != ""))
+        influenceTint := ""
+    if (paletteLayout && influenceTint != "" && newTint = "")
+        newTint := tint
     ; size = the pad itself; the window (and its bitmap) is win = size + 2 * margin wide: the
     ; margin holds the shadow. The pad is drawn in its own coordinates (0..size), shifted by the margin.
     size := surface.size
@@ -809,7 +816,13 @@ RenderPadSurfaceGdip(surface, tint, newTint := "")
             }
         }
 
-        split := size // 2
+        if (paletteLayout) {
+            originEnd := Round(size * 0.425)
+            resultEnd := influenceTint != "" ? Round(size * 0.85) : size - border
+        } else {
+            originEnd := size // 2
+            resultEnd := originEnd
+        }
         brush := 0
         EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", 0
             , "Ptr*", &brush, "UInt"), "create reusable band brush")
@@ -828,12 +841,21 @@ RenderPadSurfaceGdip(surface, tint, newTint := "")
                 if (newTint = "") {
                     DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics
                         , "Ptr", brush, "Int", border, "Int", y, "Int", inner, "Int", height)
-                } else {
+                } else if (influenceTint = "") {
                     DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics
-                        , "Ptr", brush, "Int", border, "Int", y, "Int", split - border, "Int", height)
+                        , "Ptr", brush, "Int", border, "Int", y, "Int", originEnd - border, "Int", height)
                     DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", PadColorWithAlpha(newTint, alpha))
                     DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics
-                        , "Ptr", brush, "Int", split, "Int", y, "Int", size - border - split, "Int", height)
+                        , "Ptr", brush, "Int", originEnd, "Int", y, "Int", size - border - originEnd, "Int", height)
+                } else {
+                    DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics
+                        , "Ptr", brush, "Int", border, "Int", y, "Int", originEnd - border, "Int", height)
+                    DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", PadColorWithAlpha(newTint, alpha))
+                    DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics
+                        , "Ptr", brush, "Int", originEnd, "Int", y, "Int", resultEnd - originEnd, "Int", height)
+                    DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", PadColorWithAlpha(influenceTint, alpha))
+                    DllCall("gdiplus\GdipFillRectangleI", "Ptr", graphics
+                        , "Ptr", brush, "Int", resultEnd, "Int", y, "Int", size - border - resultEnd, "Int", height)
                 }
             }
 
@@ -841,9 +863,13 @@ RenderPadSurfaceGdip(surface, tint, newTint := "")
                 , "Int", 4, "UInt"), "enable antialiasing for the SVG")
             if (newTint = "") {
                 FillDropLevelSvg(graphics, paths, tint, size, border, inner)
+            } else if (influenceTint = "") {
+                FillDropLevelSvg(graphics, paths, tint, size, border, originEnd - border)
+                FillDropLevelSvg(graphics, paths, newTint, size, originEnd, size - border - originEnd)
             } else {
-                FillDropLevelSvg(graphics, paths, tint, size, border, split - border)
-                FillDropLevelSvg(graphics, paths, newTint, size, split, size - border - split)
+                FillDropLevelSvg(graphics, paths, tint, size, border, originEnd - border)
+                FillDropLevelSvg(graphics, paths, newTint, size, originEnd, resultEnd - originEnd)
+                FillDropLevelSvg(graphics, paths, influenceTint, size, resultEnd, size - border - resultEnd)
             }
 
             if (PadDrawHighlight) {
@@ -878,38 +904,52 @@ RenderPadSurfaceGdip(surface, tint, newTint := "")
     return true
 }
 
-RenderBigStickySurface(surface, tint, newTint := "")
+RenderBigStickySurface(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
     tint := NormalizeStickyHexColor(tint)
     newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
-    if (newTint = tint)
+    influenceTint := (influenceTint = "") ? "" : NormalizeStickyHexColor(influenceTint)
+    if (newTint = tint && !(paletteLayout && influenceTint != ""))
         newTint := ""
+    if (!paletteLayout)
+        influenceTint := ""
+    if (newTint = "" && !(paletteLayout && influenceTint != ""))
+        influenceTint := ""
+    if (paletteLayout && influenceTint != "" && newTint = "")
+        newTint := tint
     bg := GetStickyBackground()
-    RenderPadSurfaceGdip(surface, tint, newTint)
-    if !PushXYPadSurface(surface, tint, bg, newTint)
+    RenderPadSurfaceGdip(surface, tint, newTint, influenceTint, paletteLayout)
+    if !PushXYPadSurface(surface, tint, bg, newTint, influenceTint, paletteLayout)
         return false
     return true
 }
 
-RenderXYPadSurface(surface, tint, newTint := "")
+RenderXYPadSurface(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
     global MiniPadRenderCache
 
     tint := NormalizeStickyHexColor(tint)
     newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
-    if (newTint = tint)
+    influenceTint := (influenceTint = "") ? "" : NormalizeStickyHexColor(influenceTint)
+    if (newTint = tint && !(paletteLayout && influenceTint != ""))
         newTint := ""
+    if (!paletteLayout)
+        influenceTint := ""
+    if (newTint = "" && !(paletteLayout && influenceTint != ""))
+        influenceTint := ""
+    if (paletteLayout && influenceTint != "" && newTint = "")
+        newTint := tint
     size := surface.size
     win := surface.win          ; the window holds the pad plus its shadow margin
     bg := GetStickyBackground()
-    cacheKey := tint . "|" . newTint . "|" . bg . "|" . size
+    cacheKey := tint . "|" . newTint . "|" . influenceTint . "|" . paletteLayout . "|" . bg . "|" . size
     if (MiniPadRenderCache.Has(cacheKey)) {
         DllCall("RtlMoveMemory", "Ptr", surface.bits, "Ptr", MiniPadRenderCache[cacheKey]
             , "UPtr", win * win * 4)
-        return PushXYPadSurface(surface, tint, bg, newTint)
+        return PushXYPadSurface(surface, tint, bg, newTint, influenceTint, paletteLayout)
     }
 
-    RenderPadSurfaceGdip(surface, tint, newTint)
+    RenderPadSurfaceGdip(surface, tint, newTint, influenceTint, paletteLayout)
     if (MiniPadRenderCache.Count >= 60) {
         for k in MiniPadRenderCache {
             MiniPadRenderCache.Delete(k)
@@ -919,10 +959,10 @@ RenderXYPadSurface(surface, tint, newTint := "")
     copy := Buffer(win * win * 4)
     DllCall("RtlMoveMemory", "Ptr", copy, "Ptr", surface.bits, "UPtr", win * win * 4)
     MiniPadRenderCache[cacheKey] := copy
-    return PushXYPadSurface(surface, tint, bg, newTint)
+    return PushXYPadSurface(surface, tint, bg, newTint, influenceTint, paletteLayout)
 }
 
-PushXYPadSurface(surface, tint, bg, newTint := "")
+PushXYPadSurface(surface, tint, bg, newTint := "", influenceTint := "", paletteLayout := false)
 {
     global MiniPadLastRender
 
@@ -940,6 +980,8 @@ PushXYPadSurface(surface, tint, bg, newTint := "")
         return false
     surface.tint := tint
     surface.newTint := newTint
+    surface.influenceTint := influenceTint
+    surface.paletteLayout := paletteLayout
     surface.bg := bg
     if (surface.key = "__mini_pad__")
         MiniPadLastRender := A_TickCount
