@@ -957,17 +957,21 @@ CommitStickyBrushShortcut()
 
 SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source := "zone")
 {
-    global StickyBrushInfo, StickyPaletteResults, FavoritesTargetGroup, ActiveStickyKey, GlobalTileSelected
+    global StickyBrushInfo, FavoritesTargetGroup, ActiveStickyKey, GlobalTileSelected
 
     displayName := brush.name
-    promotePaletteResult := isUpdate && StickyPaletteResults.Has(stickyId)
-    if (promotePaletteResult)
-        color := NormalizeStickyHexColor(StickyPaletteResults[stickyId])
-    favoriteSelectionRequired := false
     if (isUpdate && (stickyId = "" || !StickyBrushInfo.Has(stickyId))) {
         ShowOSD("No existing Sticky preset to modify.", 2500)
         return false
     }
+    if (isUpdate) {
+        color := GetStickyPaletteDotColor(stickyId)
+        if (color = "") {
+            ShowOSD("Sticky update not saved: the selected palette color is unavailable.", 3000)
+            return false
+        }
+    }
+    favoriteSelectionRequired := false
 
     if (!CaptureStickyBrushValues(brush, &water, &opacity)) {
         ShowOSD("Sticky not saved: could not read Opacity (and Water when available) for "
@@ -1059,8 +1063,8 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
         }
     }
 
-    if (promotePaletteResult && !ApplyStickyColor(brush, color)) {
-        ShowOSD("Sticky update not saved: the result color could not be applied.", 3000)
+    if (isUpdate && !ApplyStickyColor(brush, color)) {
+        ShowOSD("Sticky update not saved: the selected color could not be applied.", 3000)
         return false
     }
 
@@ -4887,7 +4891,7 @@ ShowBigStickyCommand()
             BigStickyCommandGui := strip.gui
             BigStickyCommandHwnd := strip.hwnd
         } else {
-            path := A_ScriptDir . "\cmd-sticky-mini.png"
+            path := A_ScriptDir . "\img\cmd-sticky-mini.png"
             if !FileExist(path)
                 return
             panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
@@ -5054,6 +5058,7 @@ BigStickyMouseDown(hwnd, lParam)
         ; together with the selection); a press elsewhere only selects, as before.
         if (onDot) {
             BigStickyGesturePendingSelect := "selectdrag"
+            SetTimer HideXYColorSquare, 0
             SetTimer TrackBigStickyGesture, 15
         } else {
             BigStickyGesturePendingSelect := "select"
@@ -5061,6 +5066,7 @@ BigStickyMouseDown(hwnd, lParam)
     } else if (isPad && !onDot) {
         BigStickyGesturePendingSelect := "color"
     } else {
+        SetTimer HideXYColorSquare, 0
         SetTimer TrackBigStickyGesture, 15
     }
     if (BigStickyGesturePendingSelect != "select")
@@ -5155,6 +5161,8 @@ BigStickyMouseUp()
     DllCall("ReleaseCapture")
     SetTimer ClearBigStickyGestureTip, 0
     ToolTip()                                     ; value tooltip stops as soon as the click is released
+    if (BigStickyGestureKey != "" && BigStickyGestureMoved)
+        SetTimer HideXYColorSquare, -500
     if (BigInfluenceKey != "") {
         FinishBigStickyInfluence()
         return 0
@@ -5310,6 +5318,8 @@ TrackBigStickyGesture()
     bigDot := BigStickyDots[key]
     UpdateBigStickyDot(bigDot, entry)
     RaiseBigStickyDragGuard()
+    bannerColor := key = StickyGlobalTileKey ? GlobalColor : GetStickyPaletteDotColor(key)
+    ShowXYColorSquare(opacity, "waterOpacityPad", bannerColor)
     ; shown right under the dot, roughly centered on it
     ToolTip((noWaterTile ? "" : "Water " . water . "  /  ") . "Opacity " . opacity
         , Integer(bigDot.centerX) - 65, Integer(bigDot.centerY) + DotDiameter // 2 + DotOuterWidth + 6)
@@ -5340,14 +5350,14 @@ FinishBigStickyGesture(key)
 
 ; =====================================================================
 ; Influence: Alt + drag on the split Big pad.
-;   left half  = the saved color (origin, never touched)
-;   right half = the color being edited. At the press it is the INFLUENCE color (B); during the drag
-;                it shows origin -> B according to the drag (rate 0 .. 1); the pad is not split at rate 0.
+;   pad zones  = the saved origin, current result, and (when present) influence color.
+;   Alt + drag mixes origin and influence; during the drag the result follows the rate (0 .. 1).
 ;   release    = the mixed color is written into Rebelle; the influence stays in memory so the next
-;                drag can start again from the origin. "Edit" promotes the visible result to origin.
+;                drag can start again from the origin. Clicking a zone selects its color for the dot;
+;                "Edit" promotes the dot's base color to origin.
 ; The calculation itself is MixInfluenceColors (below): the gesture only produces a rate.
 ; =====================================================================
-; The two ends of a split pad: the saved color and the color being edited. False if it is not split.
+; Returns the saved origin and current color used by influence calculations.
 GetBigInfluenceEnds(key, &origin, &current)
 {
     global StickyGlobalTileKey, GlobalColorBase, GlobalColor
@@ -5639,7 +5649,7 @@ FinishBigStickyInfluence()
     CommitBigStickyInfluence(key, mix)
 }
 
-; The mix goes into Rebelle at the release: the sync and "Edit" read Rebelle's color.
+; The mix is applied at release; Edit promotes the Sticky dot's base color.
 CommitBigStickyInfluence(key, mix)
 {
     global StickyGlobalTileKey, RecallDepth, RecallSerial
@@ -8438,7 +8448,7 @@ GetPropsToolId(automationId)
     return match[1]
 }
 
-ShowXYColorSquare(opacity, space := "")
+ShowXYColorSquare(opacity, space := "", color := "")
 {
     global XYColorSquareGui, XYColorSquareColor, XYColorSquareOpacity
     global XYColorSquareVisible, XYColorSquareRect
@@ -8454,7 +8464,7 @@ ShowXYColorSquare(opacity, space := "")
     if (windowW <= 0 || windowH <= 0)
         return
 
-    color := ReadHexColorFast()
+    color := color != "" ? NormalizeStickyHexColor(color) : ReadHexColorFast()
     if (!IsObject(XYColorSquareGui)) {
         XYColorSquareGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x80020")
         XYColorSquareGui.MarginX := 0
@@ -9460,7 +9470,7 @@ ShowMiniPad(x, y)
             MiniPadCmdGui := strip.gui
             cmdNew := true
         } else {
-            path := A_ScriptDir . "\cmd-sticky-mini.png"
+            path := A_ScriptDir . "\img\cmd-sticky-mini.png"
             if FileExist(path) {
                 panel := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
                 panel.MarginX := 0, panel.MarginY := 0

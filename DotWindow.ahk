@@ -16,9 +16,9 @@
 global DotDiameter := 0                 ; size of the dot, outline included (set by ApplyDotMetrics)
 global DotBorderWidth := 1              ; the 1 px outline
 global DotOuterWidth := 0               ; no ring outside the dot any more (kept: BrushPad.ahk adds it to DotDiameter)
-global DotShapeSvgFile := A_ScriptDir . "\PastilleArrondis.svg"
-global DotContourColor := "5F5F5F"      ; the 1 px outline of the dot (opaque)
-global DotShadowAlpha := 0.30           ; opacity of the shadow at the edge of the dot (0 to 1)
+global DotShapeSvgFile := A_ScriptDir . "\img\PastilleArrondis.svg"
+global DotContourColor := "767676"      ; the 1 px outline of the dot (opaque)
+global DotShadowAlpha := 0.15           ; opacity of the shadow at the edge of the dot (0 to 1)
 global DotShadowPower := 2.0            ; fall-off: 1 = linear, 2 = softer, 3 = shorter
 global TintWidth := 0
 global OpacityWidth := 0

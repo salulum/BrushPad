@@ -1,7 +1,7 @@
 ; =====================================================================
 ; PadRender.ahk  -  GDI+ rendering of the water/opacity pads (Big and Mini)
 ; Included by the main script (#Include). Do not run it on its own.
-;   - GDI+ start/stop, SVG "DropLevel" relief (DropLevel.svg, next to the script)
+;   - GDI+ start/stop, SVG "DropLevel" relief (img\DropLevel.svg)
 ;   - pad drawing (RenderPadSurfaceGdip) and the Big / Mini wrappers
 ;   - pad shape (CoinsArrondisA.svg): rounded outline, 1 px light outline and drop shadow
 ; No UIA / Rebelle access here: only drawing.
@@ -10,15 +10,15 @@
 ; Helpers called from the main script: NormalizeStickyHexColor, GetStickyBackground.
 ; =====================================================================
 
-global DropLevelSvgFile := A_ScriptDir . "\DropLevel.svg"
+global DropLevelSvgFile := A_ScriptDir . "\img\DropLevel.svg"
 global PadGdipToken := 0
 global DropLevelSvgData := ""
 global DropLevelSvgPaths := Map()
 
 ; ---- Pad shape, outline and shadow (see "Pad shape" below) ------------------------------------
-global PadShapeSvgFile := A_ScriptDir . "\CoinsArrondisA.svg"
+global PadShapeSvgFile := A_ScriptDir . "\img\CoinsArrondisA.svg"
 global PadContourColor := "5F5F5F"      ; the 1 px outline of a pad (opaque)
-global PadShadowAlpha := 0.35           ; opacity of the shadow at the edge of the pad (0 to 1)
+global PadShadowAlpha := 0.20           ; opacity of the shadow at the edge of the pad (0 to 1)
 global PadShadowPower := 2.0            ; fall-off: 1 = linear, 2 = softer, 3 = shorter
 global PadShapePixelOffset := 4         ; GDI+ pixel offset mode of the outline and shadow (4 = half pixel; try 3 if the outline looks blurred)
 global PadDrawHighlight := true         ; false = do not draw the white highlight path of DropLevel.svg
@@ -1000,8 +1000,8 @@ PushXYPadSurface(surface, tint, bg, newTint := "", influenceTint := "", paletteL
 ; strip size, with alpha (layered window, like the pads).
 ; =====================================================================
 
-global CmdStripSvgFile := A_ScriptDir . "\cmd-sticky-mini.svg"
-global CmdStripAltSvgFile := A_ScriptDir . "\cmd-sticky-mini-alt.svg"
+global CmdStripSvgFile := A_ScriptDir . "\img\cmd-sticky-mini.svg"
+global CmdStripAltSvgFile := A_ScriptDir . "\img\cmd-sticky-mini-alt.svg"
 global CmdStripSvgCache := Map()                  ; parsed files, by path
 
 ; Reads and parses the SVG once. Throws an Error with a readable message when the file is

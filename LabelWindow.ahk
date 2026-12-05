@@ -7,8 +7,8 @@
 ; per-pixel-alpha window), so the label is a single window: its hwnd is what the mouse handlers see.
 ; =====================================================================
 
-global LabelShapeSvgFile := A_ScriptDir . "\Etiquettes-brush.svg"             ; horizontal capsule
-global LabelCategoryShapeSvgFile := A_ScriptDir . "\Etiquettes-Catego-Test.svg"  ; vertical capsule
+global LabelShapeSvgFile := A_ScriptDir . "\img\Etiquettes-brush.svg"             ; horizontal capsule
+global LabelCategoryShapeSvgFile := A_ScriptDir . "\img\Etiquettes-Catego-Test.svg"  ; vertical capsule
 global LabelFillColor := "E1E1E1"
 global LabelTextColor := "101010"
 global LabelContourColor := "D9D9D9"
@@ -199,11 +199,11 @@ PaintLabelWindow(hwnd, w, h, text, vertical, bold)
 
 ; =====================================================================
 ; Category logos (Big): replace the vertical category bar when a logo file exists.
-; File: <CategoryLogoDir>\<Category>-logo.svg (the category as the script writes it, e.g. Pencil-logo.svg).
+; File: img\<Category>-logo.svg (the category as the script writes it, e.g. Pencil-logo.svg).
 ; The logo is drawn with the colors of its paths, with a soft shadow around it (a logo made of light grays
 ; would otherwise vanish on a light background). Without a file, the caller keeps its category-label fallback.
 ; =====================================================================
-global CategoryLogoDir := A_ScriptDir
+global CategoryLogoDir := A_ScriptDir . "\img"
 global CategoryLogoHeight := 50         ; height of a logo, px at 100 % UI scale (all logos share it)
 global CategoryLogoShadow := 4          ; room of the shadow around the logo, px at 100 %
 global CategoryLogoTopPercent := 5      ; where the logo starts, in % of its cell height
