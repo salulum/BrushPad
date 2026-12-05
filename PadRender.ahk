@@ -18,7 +18,7 @@ global DropLevelSvgPaths := Map()
 ; ---- Pad shape, outline and shadow (see "Pad shape" below) ------------------------------------
 global PadShapeSvgFile := A_ScriptDir . "\img\CoinsArrondisA.svg"
 global PadContourColor := "5F5F5F"      ; the 1 px outline of a pad (opaque)
-global PadShadowAlpha := 0.20           ; opacity of the shadow at the edge of the pad (0 to 1)
+global PadShadowAlpha := 0.15         ; opacity of the shadow at the edge of the pad (0 to 1)
 global PadShadowPower := 2.0            ; fall-off: 1 = linear, 2 = softer, 3 = shorter
 global PadShapePixelOffset := 4         ; GDI+ pixel offset mode of the outline and shadow (4 = half pixel; try 3 if the outline looks blurred)
 global PadDrawHighlight := true         ; false = do not draw the white highlight path of DropLevel.svg
