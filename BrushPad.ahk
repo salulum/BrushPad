@@ -93,12 +93,12 @@ ListLines 0
 ; add ctrl backspace in rebelle's shortcut to remove a brush preset is needed.
 ;
 ; UIA.ahk (github.com/Descolada/UIA-v2, folder Lib) must sit next to this script
-; requirements : AutoHotkey v2.0, rebelle7-8, windows.
-; The Navigator panel must be wide enough to show its zoom and rotation sliders (they are used to set the values).
-; Script : Stickycolor.ahk 
-; Description : zoom helpers for Rebelle
+; requirements : AutoHotkey v2.0, rebelle 8, windows.
+; 
+; Script : brushpad.ahk 
+; Description : preset pad for rebelle.
 ; Author  : salulum (coded with the help of LLMs)
-; version : 0.9
+; version : 0.5
 ; License : MIT, Copyright (c) 2026 salulum
 ; ==============
 
@@ -223,6 +223,8 @@ global StickyBrushInfo := Map()
 global StickyBrushValues := Map()
 global ActiveStickyByBrush := Map()
 global NextStickyId := 1
+global StickyOrphanCount := 0              ; deleted "last pad of a brush": brushes possibly left in Favorites > Sticky
+global StickyOrphanReminderStep := 20
 global ActiveStickyKey := ""
 global StickyPresetsFile := A_ScriptDir . "\StickyBrushPresets.ini"
 global StickyGlobalTileKey := "__sticky_global_color__"
@@ -264,7 +266,7 @@ global StickyTileMoveOriginX := 0
 global StickyTileMoveOriginY := 0
 global StickyTileHoverKey := ""
 global StickyTileHoverTipVisible := false
-global StickyDisplayMode := "Mini"
+global StickyDisplayMode := "Big"
 global MiniStickyLayout := "Horizontal"
 global BigStickyLayout := "Auto"
 global StickyModesGui := ""
@@ -312,7 +314,7 @@ global MiniInfluenceMoved := false
 global MiniInfluenceLastRate := -1
 
 ; The old Auto-save active sticky color option is obsolete: Stickies commit color only through Edit.
-global StickyBackgroundMode := "Transparent"
+global StickyBackgroundMode := "White"
 global StickyBackgroundHex := "FFFFFF"
 global StickyAllowedCategories := Map()   ; categories that accept a NEW Sticky (normalized, see NormalizeStickyCategory)
 global BigStickyCommandGui := ""
@@ -360,17 +362,10 @@ global StickyHoldGraceMs := 1000        ; Rebelle needs a moment to give the bru
 global StickyHoldDebug := false         ; true: an OSD tells what the hold logic does (to find out why a sticky is lost)
 global LeftSticky := ""                 ; the sticky just left because the tool / brush changed: {key, preview, tick}
 global LeftStickyMaxAgeMs := 0          ; how long it can be taken back (0 = no limit)
-global StickyPickerGui := ""
-global StickyPickerList := ""
-global StickyPickerImageList := 0
-global StickyPickerRows := Map()
-global StickyPickerTargetHwnd := 0
-global StickyPickerLastX := ""
-global StickyPickerLastY := ""
-global StickyPickerSettingsFile := A_ScriptDir . "\StickyBrushPicker.ini"
 global SpreadStickyColorEnabled := false
 global StickySequenceActive := false
 global StickyShortcutPending := false
+global StickyPrefetch := ""   ; {brush, color, tick} read while waiting for a possible 2nd press
 global ReturnGlobalColor := ""
 global SpreadExitColor := ""
 global LastDotSyncKey := ""
@@ -387,6 +382,7 @@ global LastBrushCheck := 0
 global LastBrushSearch := 0
 global BrushUiaCache := Map()
 global StickyItemCache := Map()
+global StickyFavoritesCacheDirty := false
 global StickyCacheWindowSig := ""
 global StickyListCache := ""
 global StickyCategoryPanelCache := ""
@@ -400,12 +396,12 @@ global CategorySwitched := false
 global RecallDepth := 0
 global RecallSerial := 0
 global GlobalTileSelected := false
-global MiniGlobalColorSampleCold := true
+global GlobalColorSampleCold := true
 global SyncIdleSafetyMs := 3000   ; no physical input: SyncDotColor still reads at least this often
 global BrushListPanelCache := Map()      ; panel AutomationId -> UIA element (periodic brush read only)
 global BrushListPanelMissTick := Map()   ; panel AutomationId -> tick when it was found absent
-global MiniColorSampleKey := ""
-global MiniColorSampleHex := ""
+global GlobalColorSampleKey := ""
+global GlobalColorSampleHex := ""
 global CategoryShortcuts := Map("watercolor", "+w", "ink", "+i", "favorite", "+b")
 global FavoritesTargetGroup := "Sticky"
 
@@ -415,7 +411,6 @@ OnExit((*) => FlushStickyPresets())   ; write pending presets on exit/reload
 
 ; Initialize color dot
 CreateDotGui(PureColor, AppliedColor)
-OnMessage(0x0100, StickyPickerKeyDown)
 OnMessage(0x0201, StickyTileMouseDown)
 OnMessage(0x0202, StickyTileMouseUp)
 OnMessage(0x0203, StickyTileMouseDoubleClick)
@@ -493,7 +488,7 @@ Watchdog()
                 return
             }
 
-            HandleStickyAction(state, brush, color)
+            HandleStickyAction(state, brush, color, "Mini command strip")
             return
         }
 
@@ -535,22 +530,52 @@ Watchdog()
 #HotIf WinActive("ahk_group " . NavWinExe)
 
 ~Space & b up::HandleStickyBrushShortcut()
-~Space & p up::ShowStickyBrushPicker()
 
 #HotIf
 
 ; Makes sure the brush is in Favorites (group 'Sticky').
 ; Returns {status, name, detail}, status = "exists" | "added" | "nogroup" | "unseen"
 ; (name = full brush name as listed in Favorites). Throws on UIA failure.
+; --- TIMING (temporary) -------------------------------------------------
+global TimingT0 := 0, TimingLast := 0, TimingLog := "", TimingOn := false
+TStart() {
+    global TimingT0, TimingLast, TimingLog, TimingOn
+    TimingT0 := TimingLast := A_TickCount
+    TimingLog := ""
+    TimingOn := true
+}
+TMark(label) {
+    global TimingLast, TimingLog, TimingOn
+    if (!TimingOn)
+        return
+    now := A_TickCount
+    TimingLog .= label . ": " . (now - TimingLast) . " ms`n"
+    TimingLast := now
+}
+TFlush(status := "") {
+    global TimingT0, TimingLog, TimingOn
+    if (!TimingOn)
+        return
+    TimingOn := false
+    try FileAppend("----- " . A_Now . " " . status . "`n" . TimingLog
+        . "TOTAL: " . (A_TickCount - TimingT0) . " ms`n", A_ScriptDir . "\brush_timing.log", "UTF-8")
+}
+; ------------------------------------------------------------------------
+
 EnsureBrushInFavorites(info)
 {
     global FavoritesTargetGroup
 
+    TMark("--- enter EnsureBrushInFavorites")
     brushName := GetFullBrushName(info)
+    TMark("GetFullBrushName")
 
     ; Copy the current brush preset
     Send "^+c"
-    Sleep 80
+    Sleep 50
+    TMark("copy ^+c + Sleep50")
+
+
 
     ; Reach Favorites
     categoryId := GetBrushCategoryPanelId("FAVORITE")
@@ -559,85 +584,109 @@ EnsureBrushInFavorites(info)
         if (!TrySwitchCategoryByShortcut("FAVORITE", categoryId, &panel))
             throw Error("Favorites category not reachable")
     }
+    TMark("reach Favorites (panel)")
     if (!EnsureFavoriteTabSelected())
         throw Error("Could not open the Favorite tab.")
+    TMark("EnsureFavoriteTabSelected")
 
-    box := GetFavoritesBox(categoryId)
+    box := GetFavoritesBox(categoryId, panel)
     if (!box)
         throw Error("Favorites brush box not found")
+    TMark("GetFavoritesBox #1")
 
     header := FindFavoriteGroupHeader(box)
+    TMark("FindFavoriteGroupHeader #1")
     if (!header)
         return {status: "nogroup", name: brushName, detail: "", group: ""}
 
-    ; Select Sticky as the paste target
-    countBefore := CountGroupItems(header)
+        ; Select Sticky as the paste target
     SelectFavoriteGroup(header)
-    Sleep 80
+    TMark("SelectFavoriteGroup (click)")
 
-    box := GetFavoritesBox(categoryId)
+    box := GetFavoritesBox(categoryId, panel)
     header := box ? FindFavoriteGroupHeader(box) : ""
+    TMark("re-read box+header #2")
+    if (!box || !header) {
+        Sleep 80
+        box := GetFavoritesBox(categoryId, panel)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+    }
     if (!box || !header)
         throw Error("Favorites Sticky group was lost")
 
-    countAfter := CountGroupItems(header)
+
 
     ; Always wait and re-read the tree before any further click or paste:
     ; stale coordinates can make Rebelle interpret a click as a brush move.
-    EnsureFavoriteGroupExpanded(header)
-    Sleep 100
-    box := GetFavoritesBox(categoryId)
+    EnsureFavoriteGroupOpen(header)
+    TMark("EnsureFavoriteGroupOpen")
+
+    box := GetFavoritesBox(categoryId, panel)
     header := box ? FindFavoriteGroupHeader(box) : ""
+
+    if (!box || !header) {
+        Sleep 100
+        box := GetFavoritesBox(categoryId, panel)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+    }
+
     if (!box || !header)
         throw Error("Favorites Sticky group was lost while opening it")
 
-    ; Check only the Sticky group. A copy in another Favorites group
-    ; does not prevent adding the brush to Sticky.
-    before := GetFavoriteBrushNames(box)
-    stickyNames := GetFavoriteGroupBrushNames(header)
 
-    if (FavoritesHasBrush(stickyNames, brushName)) {
+        
+
+    ; Snapshot only Sticky; copies in other groups do not count.
+    TMark("(before group-open/re-read #3)")
+    before := GetFavoriteGroupBrushNames(header)
+    TMark("GetFavoriteGroupBrushNames BEFORE (" . before.Length . " items)")
+
+    if (FavoritesHasBrush(before, brushName)) {
         return {status: "exists", name: brushName
-            , detail: SelectFavoriteBrush(brushName), group: FavoritesTargetGroup}
+            , detail: SelectFavoriteBrush(brushName, panel), group: FavoritesTargetGroup}
     }
 
     ; Add it to Sticky even if it exists in a different Favorites group
     Send "^+v"
+    TMark("paste ^+v")
 
     start := A_TickCount
-    newName := WaitForNewFavorite(categoryId, before, 800, &after)
+    newName := WaitForNewFavorite(categoryId, before, 800, &after, &header, panel)
+    TMark("WaitForNewFavorite #1")
     if (newName = "") {
         if (!EnsureFavoriteTabSelected())
             throw Error("Could not reopen the Favorite tab.")
-        box := GetFavoritesBox(categoryId)
+        box := GetFavoritesBox(categoryId, panel)
         header := box ? FindFavoriteGroupHeader(box) : ""
         if (header) {
-            EnsureFavoriteGroupExpanded(header)
+            EnsureFavoriteGroupOpen(header)
             Sleep 100
         }
-        newName := WaitForNewFavorite(categoryId, before, 500, &after)
+        newName := WaitForNewFavorite(categoryId, before, 500, &after, &header, panel)
 
-        ; State detection can wrongly report a closed group as open. As in the
-        ; older working version, the real proof is that the new item shows up:
-        ; if it still does not, open the group once with the arrow.
+        ; Confirm the new item after ensuring the Sticky list is visible.
         if (newName = "") {
-            box := GetFavoritesBox(categoryId)
+            box := GetFavoritesBox(categoryId, panel)
             header := box ? FindFavoriteGroupHeader(box) : ""
             if (header) {
-                ToggleFavoriteGroup(header)
+                EnsureFavoriteGroupOpen(header)
                 Sleep 150
             }
-            newName := WaitForNewFavorite(categoryId, before, 500, &after)
+            newName := WaitForNewFavorite(categoryId, before, 500, &after, &header, panel)
         }
     }
 
-    if (newName = "")
+    if (newName = "") {
         return {status: "unseen", name: brushName, group: ""
             , detail: "Items before/after : " . before.Length . " / " . after.Length}
+    }
 
 
+    TMark("(after wait)")
+    detail := SelectFavoriteBrush(newName, panel)
+    TMark("SelectFavoriteBrush")
     return {status: "added", name: newName, group: FavoritesTargetGroup
-        , detail: SelectFavoriteBrush(newName)}
+        , detail: detail}
 }
 
 GetFullBrushName(info)
@@ -653,9 +702,10 @@ GetFullBrushName(info)
     return info.name
 }
 
-GetFavoritesBox(categoryId)
+GetFavoritesBox(categoryId, panel := "")
 {
-    panel := FindBrushCategoryPanel(categoryId)
+    if (!panel || !IsUiaElementAlive(panel))
+        panel := FindBrushCategoryPanel(categoryId)
     if (!panel)
         return ""
     return panel.FindFirst({AutomationId: categoryId . ".frameBrushPresets.boxBrushPresets"})
@@ -669,16 +719,6 @@ FindFavoriteGroupHeader(box)
         return box.FindFirst({Name: FavoritesTargetGroup, Type: "Text"})
     } catch {
         return ""
-    }
-}
-
-CountGroupItems(header)
-{
-    try {
-        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
-        return list ? list.FindAll({Type: "ListItem"}).Length : 0
-    } catch {
-        return -1
     }
 }
 
@@ -697,50 +737,62 @@ ToggleFavoriteGroup(header)
     images[1].Click("left", 1, "", "", false, 0)
 }
 
-WaitForNewFavorite(categoryId, before, timeoutMs, &after)
+WaitForNewFavorite(categoryId, before, timeoutMs, &after, &header, panel := "")
 {
     after := before
+
+    ; FAST PATH – the new preset collage always lands at the FIRST slot
+    ; of the Sticky group. After a short pause we ask Rebelle once whether
+    ; the current list already contains the new name. If it does, we return
+    ; it immediately instead of waiting up to 800 ms polling.
+    if (IsFavoriteStickyHeaderValid(header)) {
+        pollStart := A_TickCount
+        while (A_TickCount - pollStart < 400) {
+            Sleep 15
+            names := GetFavoriteGroupBrushNames(header)
+            newName := FavoritesNewName(before, names)
+            if (newName != "") {
+                after := names
+                TMark("  wait: polling (" . (A_TickCount - pollStart) . " ms)")
+                return newName
+            }
+        }
+        TMark("  wait: polling timeout")
+    }
+
+    ; Fallback: keep the original polling loop (check every 15 ms).
     start := A_TickCount
     while (A_TickCount - start < timeoutMs) {
-        Sleep 40
-        ; Re-find the box each time: the cached UIA element can be stale
-        freshBox := GetFavoritesBox(categoryId)
-        if (!freshBox)
+        Sleep 15
+        if (!IsFavoriteStickyHeaderValid(header)) {
+            box := GetFavoritesBox(categoryId, panel)
+            header := box ? FindFavoriteGroupHeader(box) : ""
+        }
+        if (!header)
             continue
-        after := GetFavoriteBrushNames(freshBox)
+        after := GetFavoriteGroupBrushNames(header)
         if (after.Length > before.Length)
             return FavoritesNewName(before, after)
     }
     return ""
 }
 
-SelectFavoriteBrush(name)
+
+SelectFavoriteBrush(name, panel := "")
 {
     global FavoritesTargetGroup
 
     ; Same info shape as a sticky brush, with FAVORITE as category
-    group := ""
-    try group := GetBrushGroupName({category: "FAVORITE", name: name})
+    ; The brush was just added to / found in the Sticky group: no need to look its group up.
+    group := FavoritesTargetGroup
     info := {category: "FAVORITE", name: name, group: group}
     key := StrLower("FAVORITE|" . name)
     try {
-        SelectBrush(info, key, true)
+        SelectBrush(info, key, true, panel)
         return "selected"
     } catch as err {
         return "NOT selected : " . err.Message
     }
-}
-
-GetFavoriteBrushNames(box)
-{
-    names := []
-    for item in box.FindAll({Type: "ListItem"}) {
-        try {
-            names.Push(item.Name)
-        } catch {
-        }
-    }
-    return names
 }
 
 GetFavoriteGroupBrushNames(header)
@@ -760,9 +812,6 @@ GetFavoriteGroupBrushNames(header)
 
 GetFavoriteGroupBrushItem(brushName, &status, &headerOut, cacheGroupItems := false)
 {
-    global LastFavoriteGroupList, StickyItemCache
-
-    LastFavoriteGroupList := ""
     status := "unknown"
     headerOut := ""
     categoryId := GetBrushCategoryPanelId("FAVORITE")
@@ -781,6 +830,22 @@ GetFavoriteGroupBrushItem(brushName, &status, &headerOut, cacheGroupItems := fal
         return ""
     }
 
+    item := FindFavoriteGroupBrushItemInList(header, brushName, &status, cacheGroupItems)
+    if (status = "found")
+        headerOut := header
+    return item
+}
+
+; Searches only the current Sticky list and returns fresh ListItem elements.
+FindFavoriteGroupBrushItemInList(header, brushName, &status, cacheGroupItems := false)
+{
+    global LastFavoriteGroupList, StickyItemCache
+
+    LastFavoriteGroupList := ""
+    status := "unknown"
+    if (!IsFavoriteStickyHeaderValid(header))
+        return ""
+
     try {
         list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
         if (!list)
@@ -797,7 +862,6 @@ GetFavoriteGroupBrushItem(brushName, &status, &headerOut, cacheGroupItems := fal
                     matchedItem := item
                     if (!cacheGroupItems) {
                         status := "found"
-                        headerOut := header
                         return item
                     }
                 }
@@ -805,7 +869,6 @@ GetFavoriteGroupBrushItem(brushName, &status, &headerOut, cacheGroupItems := fal
         }
         if (matchedItem) {
             status := "found"
-            headerOut := header
             return matchedItem
         }
         status := "missing"
@@ -814,7 +877,31 @@ GetFavoriteGroupBrushItem(brushName, &status, &headerOut, cacheGroupItems := fal
     return ""
 }
 
-; Ensures the target group is open, then selects the brush without moving the mouse.
+; Reuses the Sticky header when valid, but always reads the list items fresh.
+FindStickyFavoriteBrushItem(brushName, &status, &headerOut)
+{
+    global StickyGroupHeaderCache, LastFavoriteGroupList
+
+    LastFavoriteGroupList := ""
+    status := "unknown"
+    headerOut := IsFavoriteStickyHeaderValid(StickyGroupHeaderCache)
+        ? StickyGroupHeaderCache : ""
+    if (!headerOut) {
+        categoryId := GetBrushCategoryPanelId("FAVORITE")
+        box := GetFavoritesBox(categoryId)
+        headerOut := box ? FindFavoriteGroupHeader(box) : ""
+    }
+    if (!headerOut) {
+        status := "missing"
+        return ""
+    }
+    StickyGroupHeaderCache := headerOut
+
+    item := FindFavoriteGroupBrushItemInList(headerOut, brushName, &status)
+    return item
+}
+
+; Opens Sticky if needed, then selects the brush.
 SelectFavoriteBrushByOpeningGroup(brushName)
 {
     global LastFavoriteGroupList
@@ -825,8 +912,7 @@ SelectFavoriteBrushByOpeningGroup(brushName)
     if (!header)
         return ""
 
-    EnsureFavoriteGroupExpanded(header, false)
-    Sleep 150
+    EnsureFavoriteGroupOpen(header)
 
     wanted := NormalizeBrushName(brushName)
     Loop 6 {
@@ -892,18 +978,36 @@ FavoritesNewName(before, after)
 
 HandleStickyBrushShortcut()
 {
-    global StickyShortcutPending
+    global StickyShortcutPending, StickyPrefetch
 
     if (StickyShortcutPending) {
         SetTimer CommitStickyBrushShortcut, 0
         StickyShortcutPending := false
+        StickyPrefetch := ""
         EditCurrentStickyBrush()
         return
     }
 
     StickyShortcutPending := true
-    doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
-    SetTimer CommitStickyBrushShortcut, -doubleClickTime
+    StickyPrefetch := ""
+    ; Short fixed wait for a possible 2nd press (edit), capped by the system double-click time.
+    waitMs := Min(DllCall("GetDoubleClickTime", "UInt"), 300)
+    SetTimer CommitStickyBrushShortcut, -waitMs
+
+    ; Read brush and color now, while the wait runs. Critical defers the commit timer
+    ; and a 2nd press until the reads are done, so the commit always sees the result.
+    Critical "On"
+    try {
+        hwnd := GetNavWindowHwnd()
+        if (hwnd) {
+            brush := GetCurrentBrushInfo(hwnd, true)
+            if (IsObject(brush) && TryReadCurrentHex(&color)) {
+                CacheCurrentBrush(brush, hwnd, true)
+                StickyPrefetch := {brush: brush, color: color, tick: A_TickCount}
+            }
+        }
+    }
+    Critical "Off"
 }
 
 EditCurrentStickyBrush()
@@ -931,9 +1035,16 @@ EditCurrentStickyBrush()
 
 CommitStickyBrushShortcut()
 {
-    global StickyShortcutPending
+    global StickyShortcutPending, StickyPrefetch
 
     StickyShortcutPending := false
+    pre := StickyPrefetch
+    StickyPrefetch := ""
+    if (IsObject(pre) && A_TickCount - pre.tick < 2000) {
+        SaveStickyBrushAction(pre.brush, pre.color, "", false, "shortcut")
+        return
+    }
+
     hwnd := GetNavWindowHwnd()
     if (!hwnd) {
         ShowOSD("Rebelle window was not found.", 2500)
@@ -959,6 +1070,7 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
 {
     global StickyBrushInfo, FavoritesTargetGroup, ActiveStickyKey, GlobalTileSelected
 
+    TStart()
     displayName := brush.name
     if (isUpdate && (stickyId = "" || !StickyBrushInfo.Has(stickyId))) {
         ShowOSD("No existing Sticky preset to modify.", 2500)
@@ -979,6 +1091,7 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
         return false
     }
 
+    TMark("[save] CaptureStickyBrushValues")
     relatedId := stickyId
     if (!isUpdate && relatedId = "")
         relatedId := FindActiveStickyForBrush(brush.key)
@@ -1002,6 +1115,7 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
         return
     }
 
+    TMark("[save] before group lookup")
     note := ""
     if (relatedId != "" && StickyBrushInfo.Has(relatedId)) {
         oldInfo := StickyBrushInfo[relatedId]
@@ -1014,6 +1128,7 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
         location := ""
     }
 
+    TMark("[save] GetBrushGroupName(brush)")
     ; Keep every saved Sticky associated with its Favorites > Sticky brush.
     if (location != "FAVORITE" || fullName = "") {
         res := ""
@@ -1042,24 +1157,38 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
         }
     }
 
+    TMark("[save] EnsureBrushInFavorites done")
     ; Adding the favorite usually selects its copy. Use its live brush identity when
     ; it can be confirmed, but do not let UIA's category/name reporting block saving.
     if (favoriteSelectionRequired && location = "FAVORITE" && fullName != "") {
         hwnd := GetNavWindowHwnd()
         selectedBrush := ""
         Loop 20 {
-            candidate := GetCurrentBrushInfo(hwnd, true)
+            candidate := GetCurrentBrushInfo(hwnd, false)
             if (IsObject(candidate)
                 && NormalizeBrushName(GetFullBrushName(candidate)) = NormalizeBrushName(fullName)) {
                 selectedBrush := candidate
                 break
             }
+
+            ; Detached panels may live in another top-level window. Try the wider search only when
+            ; the anchored window has no current brush info, and only every few polls.
+            if (!IsObject(candidate) && Mod(A_Index, 5) = 0) {
+                candidate := GetCurrentBrushInfo(hwnd, true)
+                if (IsObject(candidate)
+                    && NormalizeBrushName(GetFullBrushName(candidate)) = NormalizeBrushName(fullName)) {
+                    selectedBrush := candidate
+                    break
+                }
+            }
             Sleep 50
         }
+        TMark("[save] wait loop GetCurrentBrushInfo")
         if (IsObject(selectedBrush)) {
             brush := selectedBrush
             CacheCurrentBrush(brush, hwnd, true)
             ApplyStickyColor(brush, color)
+            TMark("[save] CacheCurrentBrush + ApplyStickyColor")
         }
     }
 
@@ -1070,17 +1199,22 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
 
     if (!isUpdate && FindStickyIdsForBrush(brush.key).Length > 0)
         stickyId := CreateStickyId()
+    TMark("[save] before StoreStickyBrush")
     stickyId := StoreStickyBrush(brush, color, groupName, fullName, location, stickyId, water, opacity)
+    TMark("[save] StoreStickyBrush")
 
     if (isUpdate) {
         ShowOSD("Sticky updated: " . displayName . note, 1500)
     } else {
         verb := source = "zone" ? "added" : "saved"
-        ShowOSD("Sticky " . verb . ": " . displayName . note, note = "" ? 1500 : 3000)
+        ShowOSD("Sticky " . verb . ": " . displayName . note, note = "" ? 1500 : 2000)
         ; When EnsureBrushInFavorites ran, Rebelle is already on the Favorites copy.
+        TMark("[save] OSD")
         RecallStickyBrush(stickyId, GetNavWindowHwnd(), !favoriteSelectionRequired)
+        TMark("[save] RecallStickyBrush")
     }
     SetTimer RefreshStickySync, -1
+    TFlush("save/" . source)
     return true
 }
 
@@ -1131,6 +1265,7 @@ StoreStickyBrush(brush, color, groupName, fullName := "", location := "", sticky
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor
     global ActiveStickyByBrush
     global StickySequenceActive, ReturnGlobalColor, GlobalColor, SpreadExitColor, GlobalTileSelected
+    global StickyGlobalTileKey
 
     if (stickyId = "") {
         stickyId := FindActiveStickyForBrush(brush.key)
@@ -1147,7 +1282,7 @@ StoreStickyBrush(brush, color, groupName, fullName := "", location := "", sticky
         }
     }
     if (!StickySequenceActive) {
-        ReturnGlobalColor := GlobalColor
+        ReturnGlobalColor := GetStickyPaletteDotColor(StickyGlobalTileKey)
         SpreadExitColor := ""
         StickySequenceActive := true
     }
@@ -1174,7 +1309,6 @@ StoreStickyBrush(brush, color, groupName, fullName := "", location := "", sticky
     ActiveStickyByBrush[brush.key] := stickyId
     LastObservedBrushKey := brush.key
     SaveStickyPresets()
-    RefreshStickyList()
     RefreshStickyTileRow()
     return stickyId
 }
@@ -1275,22 +1409,25 @@ IsStickyCategoryAllowed(brush)
     return StickyAllowedCategories.Has(NormalizeStickyCategory(brush.category))
 }
 
-HandleStickyAction(action, brush, color)
+HandleStickyAction(action, brush, color, source := "")
 {
-    global GlobalTileSelected
+    global GlobalTileSelected, StickyGlobalTileKey
 
-    ; Global was clicked: the sticky of this brush is no longer the selected one, so Edit and
-    ; Delete must not reach it (the brush -> sticky lookup below would still find it).
-    if (GlobalTileSelected && (action = "stickyEdit" || action = "stickyDelete")) {
+    ; Edit promotes Global's active color; Delete has no Global target.
+    if (GlobalTileSelected && action = "stickyEdit") {
+        EditStickyTileColor(StickyGlobalTileKey)
+        return
+    }
+    if (GlobalTileSelected && action = "stickyDelete") {
         ShowOSD("Global is selected: no Sticky to "
-            . (action = "stickyEdit" ? "modify." : "delete."), 2500)
+            . "delete.", 2500)
         return
     }
 
     stickyId := GetStickyModeKey(brush)
     if (action = "stickyDelete") {
         if (stickyId != "")
-            DeleteStickyPreset(stickyId)
+            DeleteStickyPadLocal(stickyId)      ; same path as Alt + double click: the brush stays in Favorites > Sticky
         else
             ShowOSD("No Sticky selected to delete.", 2500)
         return
@@ -1325,15 +1462,17 @@ LoadStickyPresets()
 {
     global BannerOnColorPanel, BannerOnMixingPalette, BannerOnWaterOpacityPad
     global StickyPresetsFile, StickyColors, StickyBrushInfo, StickyBrushValues
-    global StickyPaletteResults, StickyInfluenceColors
+    global StickyPaletteResults, StickyInfluenceColors, StickyPaletteDotColors, StickyGlobalTileKey
     global StickyTileSavedRelX, StickyTileSavedRelY, GlobalColor
     global ActiveStickyByBrush, NextStickyId
     global StickyDisplayMode, MiniStickyLayout, BigStickyLayout, BigStickySavedRelX, BigStickySavedRelY
     global GlobalWater, GlobalOpacity
 	global StickyBackgroundMode, StickyBackgroundHex
+    global StickyOrphanCount
 
+    try StickyOrphanCount := Max(0, Integer(IniRead(StickyPresetsFile, "StickyCleanup", "OrphanCount", "0")))
     try {
-        mode := IniRead(StickyPresetsFile, "StickyDisplay", "Mode", "Mini")
+        mode := IniRead(StickyPresetsFile, "StickyDisplay", "Mode", "Big")
         StickyDisplayMode := (mode = "Big") ? "Big" : "Mini"
         layout := IniRead(StickyPresetsFile, "StickyDisplay", "MiniLayout", "Auto")
         MiniStickyLayout := (layout = "Vertical") ? "Vertical" : "Horizontal"
@@ -1341,7 +1480,7 @@ LoadStickyPresets()
         BigStickyLayout := (layout = "Horizontal" || layout = "Vertical") ? layout : "Auto"
         ; the background is shared by Big and Mini ("Background"); older files used "BigBackground"
         bgMode := IniRead(StickyPresetsFile, "StickyDisplay", "Background"
-            , IniRead(StickyPresetsFile, "StickyDisplay", "BigBackground", "Transparent"))
+            , IniRead(StickyPresetsFile, "StickyDisplay", "BigBackground", "White"))
         StickyBackgroundMode := (bgMode = "White" || bgMode = "Hex") ? bgMode : "Transparent"
         StickyBackgroundHex := NormalizeStickyBackgroundHex(IniRead(StickyPresetsFile
             , "StickyDisplay", "BackgroundHex", IniRead(StickyPresetsFile, "StickyDisplay", "BigBackgroundHex", "FFFFFF")))
@@ -1370,6 +1509,17 @@ LoadStickyPresets()
         savedGlobalColor := StrUpper(IniRead(StickyPresetsFile, "Global", "Color", ""))
         if RegExMatch(savedGlobalColor, "i)^[0-9a-f]{6}$")
             GlobalColor := savedGlobalColor
+        paletteResult := StrUpper(IniRead(StickyPresetsFile, "Global", "PaletteResult", ""))
+        influenceColor := StrUpper(IniRead(StickyPresetsFile, "Global", "InfluenceColor", ""))
+        dotColor := StrUpper(IniRead(StickyPresetsFile, "Global", "DotColor", ""))
+        if (RegExMatch(paletteResult, "i)^[0-9a-f]{6}$")
+            && (paletteResult != GlobalColor || RegExMatch(influenceColor, "i)^[0-9a-f]{6}$")))
+            StickyPaletteResults[StickyGlobalTileKey] := paletteResult
+        if (RegExMatch(influenceColor, "i)^[0-9a-f]{6}$")
+            && StickyPaletteResults.Has(StickyGlobalTileKey))
+            StickyInfluenceColors[StickyGlobalTileKey] := influenceColor
+        if (RegExMatch(dotColor, "i)^[0-9a-f]{6}$"))
+            StickyPaletteDotColors[StickyGlobalTileKey] := dotColor
         GlobalWater := Max(0, Min(100, Integer(IniRead(StickyPresetsFile, "Global", "Water", 50))))
         GlobalOpacity := Max(0, Min(100, Integer(IniRead(StickyPresetsFile, "Global", "Opacity", 100))))
     }
@@ -1475,13 +1625,14 @@ SaveStickyPresetsNow()
     global StickyIniWritten
     global BannerOnColorPanel, BannerOnMixingPalette, BannerOnWaterOpacityPad
     global StickyPresetsFile, StickyColors, StickyBrushInfo, StickyBrushValues
-    global StickyPaletteResults, StickyInfluenceColors
+    global StickyPaletteResults, StickyInfluenceColors, StickyPaletteDotColors, StickyGlobalTileKey
     global StickyTileX, StickyTileY, StickyTileAnchorMon, GlobalColor
     global ActiveStickyByBrush
     global StickyDisplayMode, MiniStickyLayout, BigStickyLayout, BigStickyX, BigStickyY
     global BigStickyAnchorMon, UiScalePercent
     global GlobalWater, GlobalOpacity
 	global StickyBackgroundMode, StickyBackgroundHex
+    global StickyOrphanCount
 
     try {
         if (!FileExist(StickyPresetsFile))
@@ -1520,7 +1671,17 @@ SaveStickyPresetsNow()
             IniDelete(StickyPresetsFile, "Sticky" . (index + A_Index))
             ForgetStickyIniSection("Sticky" . (index + A_Index))
         }
+        IniWriteChanged(StickyOrphanCount, StickyPresetsFile, "StickyCleanup", "OrphanCount")
         IniWriteChanged(GlobalColor, StickyPresetsFile, "Global", "Color")
+        IniWriteChanged(StickyPaletteResults.Has(StickyGlobalTileKey)
+            ? StickyPaletteResults[StickyGlobalTileKey] : ""
+            , StickyPresetsFile, "Global", "PaletteResult")
+        IniWriteChanged(StickyInfluenceColors.Has(StickyGlobalTileKey)
+            ? StickyInfluenceColors[StickyGlobalTileKey] : ""
+            , StickyPresetsFile, "Global", "InfluenceColor")
+        IniWriteChanged(StickyPaletteDotColors.Has(StickyGlobalTileKey)
+            ? StickyPaletteDotColors[StickyGlobalTileKey] : GetStickyPaletteDotColor(StickyGlobalTileKey)
+            , StickyPresetsFile, "Global", "DotColor")
         IniWriteChanged(GlobalWater, StickyPresetsFile, "Global", "Water")
         IniWriteChanged(GlobalOpacity, StickyPresetsFile, "Global", "Opacity")
         IniWriteChanged(StickyDisplayMode, StickyPresetsFile, "StickyDisplay", "Mode")
@@ -1543,198 +1704,6 @@ SaveStickyPresetsNow()
     } catch as err {
         ShowOSD("Could not save Sticky presets:`n" . err.Message, 3500)
     }
-}
-
-ShowStickyBrushPicker()
-{
-    global StickyColors, StickyPickerGui, StickyPickerList
-    global StickyPickerRows, StickyPickerTargetHwnd
-    global StickyPickerLastX, StickyPickerLastY, StickyPickerSettingsFile
-
-    if (StickyColors.Count = 0) {
-        ShowOSD("No Sticky presets saved.", 2000)
-        return
-    }
-
-    CloseStickyBrushPicker()
-    StickyPickerRows := Map()
-    StickyPickerTargetHwnd := GetNavWindowHwnd()
-    if (!StickyPickerTargetHwnd) {
-        ShowOSD("Rebelle window was not found.", 2500)
-        return
-    }
-
-    picker := Gui("+AlwaysOnTop +ToolWindow +Resize +MinSizeW228 +MinSizeH180", "Sticky presets")
-    picker.BackColor := "202020"
-    picker.MarginX := 12
-    picker.MarginY := 10
-    picker.SetFont("s10 cF0F0F0", "Segoe UI")
-    instruction := picker.Add("Text", "x12 y10 w420 h20", "Select: click or arrows + Enter.")
-    removalInstruction := picker.Add("Text", "x12 y32 w420 h20",
-        "Check to remove; applies on close.")
-    removalInstruction.GetPos(, &removalY, , &removalH)
-    headerY := removalY + removalH + 8
-    headerBackground := picker.Add("Text", "x12 y" . headerY . " w420 h22 Background000000")
-    brushHeader := picker.Add("Text", "x46 y" . (headerY + 2) . " w170 h18 Background000000", "Brush")
-    categoryHeader := picker.Add("Text", "x216 y" . (headerY + 2) . " w200 h18 Background000000", "Category")
-    listY := headerY + 22
-    list := picker.Add("ListView", "x12 y" . listY . " w420 r10 Checked -Hdr -Multi -Border", ["", "", ""])
-    list.Opt("Background202020 cF0F0F0")
-    WinSetExStyle("-0x200", "ahk_id " . list.Hwnd)
-    DllCall("SetWindowPos", "Ptr", list.Hwnd, "Ptr", 0, "Int", 0, "Int", 0, "Int", 0, "Int", 0,
-        "UInt", 0x27)
-    list.ModifyCol(1, 34)
-
-    list.OnEvent("Click", StickyPickerListClick)
-    picker.OnEvent("Size", StickyPickerResize.Bind(instruction, removalInstruction, headerBackground,
-        brushHeader, categoryHeader, list, listY))
-    picker.OnEvent("Close", CloseStickyBrushPicker)
-    picker.OnEvent("Escape", CloseStickyBrushPicker)
-
-    StickyPickerGui := picker
-    StickyPickerList := list
-    if (!RefreshStickyList()) {
-        StickyPickerGui := ""
-        StickyPickerList := ""
-        picker.Destroy()
-        return
-    }
-    if (StickyPickerRows.Count = 0) {
-        CloseStickyBrushPicker()
-        ShowOSD("Sticky brush details are unavailable.", 2500)
-        return
-    }
-    picker.Show("Hide AutoSize")
-    picker.GetPos(, , &pickerW, &pickerH)
-    GetStickyPickerMonitorArea(&left, &top, &right, &bottom)
-    savedWidth := IniRead(StickyPickerSettingsFile, "StickyBrushPicker", "Width", pickerW)
-    savedHeight := IniRead(StickyPickerSettingsFile, "StickyBrushPicker", "Height", pickerH)
-    savedX := IniRead(StickyPickerSettingsFile, "StickyBrushPicker", "X", "")
-    savedY := IniRead(StickyPickerSettingsFile, "StickyBrushPicker", "Y", "")
-    if (IsNumber(savedWidth))
-        pickerW := Max(228, savedWidth)
-    if (IsNumber(savedHeight))
-        pickerH := Max(180, savedHeight)
-    if (IsNumber(savedX) && IsNumber(savedY)) {
-        StickyPickerLastX := Integer(savedX)
-        StickyPickerLastY := Integer(savedY)
-    }
-    pickerW := Min(pickerW, right - left)
-    pickerH := Min(pickerH, bottom - top)
-    GetStickyPickerPosition(pickerW, pickerH, left, top, right, bottom, &x, &y)
-    picker.Show("x" . x . " y" . y . " w" . pickerW . " h" . pickerH)
-    picker.GetClientPos(, , &clientWidth, &clientHeight)
-    StickyPickerResize(instruction, removalInstruction, headerBackground, brushHeader, categoryHeader,
-        list, listY, picker, 0, clientWidth, clientHeight)
-    list.Focus()
-    list.Modify(1, "Select Focus Vis")
-}
-
-RefreshStickyList()
-{
-    global StickyColors, StickyBrushInfo, StickyPickerGui, StickyPickerList
-    global StickyPickerImageList, StickyPickerRows
-
-    RefreshStickyTileRow()
-    if (!IsObject(StickyPickerGui) || !IsObject(StickyPickerList))
-        return true
-
-    try pickerHwnd := StickyPickerGui.Hwnd
-    catch
-        return true
-    if (!DllCall("IsWindow", "Ptr", pickerHwnd, "Int"))
-        return true
-
-    checkedKeys := Map()
-    selectedKey := ""
-    focusedKey := ""
-    row := 0
-    while (row := StickyPickerList.GetNext(row, "C")) {
-        if (StickyPickerRows.Has(row))
-            checkedKeys[StickyPickerRows[row]] := true
-    }
-    row := StickyPickerList.GetNext(0)
-    if (row && StickyPickerRows.Has(row))
-        selectedKey := StickyPickerRows[row]
-    row := StickyPickerList.GetNext(0, "F")
-    if (row && StickyPickerRows.Has(row))
-        focusedKey := StickyPickerRows[row]
-
-    imageList := IL_Create(Max(1, StickyColors.Count), 1)
-    if (!imageList) {
-        ShowOSD("Could not create the Sticky color swatches.", 3500)
-        return false
-    }
-
-    entries := []
-    presetOrdinals := Map()
-    try {
-        for key, color in StickyColors {
-            if (!StickyBrushInfo.Has(key))
-                continue
-            info := StickyBrushInfo[key]
-            brushKey := info.HasOwnProp("brushKey") ? info.brushKey : key
-            ordinal := presetOrdinals.Has(brushKey) ? presetOrdinals[brushKey] + 1 : 1
-            presetOrdinals[brushKey] := ordinal
-            iconIndex := AddStickyColorSwatch(imageList, color)
-            entries.Push({
-                key: key,
-                icon: iconIndex,
-                name: info.name . " [Sticky " . ordinal . "]",
-                category: GetStickyPickerCategoryLabel(info.category)
-            })
-        }
-    } catch as err {
-        IL_Destroy(imageList)
-        ShowOSD("Could not refresh Sticky brush list:`n" . err.Message, 3500)
-        return false
-    }
-
-    list := StickyPickerList
-    list.Delete()
-    list.SetImageList(imageList, 1)
-    newRows := Map()
-    for entry in entries {
-        row := list.Add("Icon" . entry.icon, "", entry.name, entry.category)
-        newRows[row] := entry.key
-        if (checkedKeys.Has(entry.key))
-            list.Modify(row, "Check")
-        if (entry.key = selectedKey)
-            list.Modify(row, "Select")
-        if (entry.key = focusedKey)
-            list.Modify(row, "Focus")
-    }
-
-    oldImageList := StickyPickerImageList
-    StickyPickerImageList := imageList
-    StickyPickerRows := newRows
-    if (oldImageList)
-        IL_Destroy(oldImageList)
-
-    if (entries.Length && !selectedKey)
-        list.Modify(1, "Select Focus Vis")
-    return true
-}
-
-StickyPickerResize(instruction, removalInstruction, headerBackground, brushHeader, categoryHeader,
-    list, listY, guiObj, minMax, width, height)
-{
-    if (minMax = -1)
-        return
-
-    contentWidth := Max(204, width - 24)
-    listWidth := contentWidth
-    availableColumnWidth := listWidth - 34
-    categoryWidth := Max(90, Min(150, Floor(availableColumnWidth * 0.35)))
-    brushWidth := availableColumnWidth - categoryWidth
-    instruction.Move(12, 10, contentWidth)
-    removalInstruction.Move(12, 32, contentWidth)
-    headerBackground.Move(12, , contentWidth)
-    list.Move(12, listY, listWidth, Max(40, height - listY - 10))
-    brushHeader.Move(46, , brushWidth)
-    categoryHeader.Move(46 + brushWidth, , categoryWidth)
-    list.ModifyCol(2, brushWidth)
-    list.ModifyCol(3, categoryWidth)
 }
 
 GetStickyPickerCategoryLabel(category)
@@ -1767,8 +1736,8 @@ InitializeTrayMenu()
 {
     global BannerPreviewMenu
 
-    A_TrayMenu.Add("Sticky Presets...", (*) => ShowStickyBrushPicker())
     A_TrayMenu.Add("Sticky modes...", (*) => ShowStickyModesGui())
+    A_TrayMenu.Add("Clean Sticky Favorites", (*) => CleanStickyFavorites())
 
     BannerPreviewMenu := Menu()
     BannerPreviewMenu.Add("On color panel", ToggleBannerPreview.Bind("colorPanel"))
@@ -2011,402 +1980,6 @@ GetRestoredWindowCenter(hwnd, &centerX, &centerY)
     return true
 }
 
-GetStickyPickerPosition(width, height, left, top, right, bottom, &x, &y)
-{
-    global StickyPickerLastX, StickyPickerLastY
-
-    if (IsNumber(StickyPickerLastX) && IsNumber(StickyPickerLastY)) {
-        x := StickyPickerLastX
-        y := StickyPickerLastY
-    } else {
-        x := left + (right - left - width) // 2
-        y := top + (bottom - top - height) // 2
-    }
-
-    x := Max(left, Min(x, right - width))
-    y := Max(top, Min(y, bottom - height))
-}
-
-StickyPickerListClick(control, row)
-{
-    if (!row || IsStickyPickerCheckboxClick(control))
-        return
-    if (row)
-        ChooseStickyBrushPickerRow(row)
-}
-
-IsStickyPickerCheckboxClick(control)
-{
-    point := Buffer(8, 0)
-    MouseGetPos(&mouseX, &mouseY)
-    NumPut("Int", mouseX, point, 0)
-    NumPut("Int", mouseY, point, 4)
-    if (!DllCall("ScreenToClient", "Ptr", control.Hwnd, "Ptr", point))
-        return false
-    clientX := NumGet(point, 0, "Int")
-    return clientX >= 0 && clientX < 22
-}
-
-StickyPickerSelectButton(*)
-{
-    global StickyPickerList
-
-    if (!IsObject(StickyPickerList))
-        return
-    row := StickyPickerList.GetNext(0, "F")
-    if (!row)
-        row := StickyPickerList.GetNext(0)
-    if (row)
-        ChooseStickyBrushPickerRow(row)
-}
-
-StickyPickerKeyDown(wParam, lParam, msg, hwnd)
-{
-    global StickyPickerList
-
-    if (!IsObject(StickyPickerList) || hwnd != StickyPickerList.Hwnd)
-        return
-    if (wParam = 0x0D) {
-        StickyPickerSelectButton()
-        return 1
-    }
-    if (wParam = 0x1B) {
-        CloseStickyBrushPicker()
-        return 1
-    }
-}
-
-ChooseStickyBrushPickerRow(row)
-{
-    global StickyPickerRows, StickyPickerTargetHwnd
-
-    if (!StickyPickerRows.Has(row))
-        return
-    key := StickyPickerRows[row]
-    hwnd := StickyPickerTargetHwnd
-    CloseStickyBrushPicker()
-    SetTimer () => RecallStickyBrush(key, hwnd), -1
-}
-
-CloseStickyBrushPicker(*)
-{
-    global StickyPickerGui, StickyPickerList, StickyPickerImageList, StickyPickerRows
-    global StickyPickerLastX, StickyPickerLastY, StickyPickerSettingsFile
-
-    checkedKeys := []
-
-    if (IsObject(StickyPickerGui)) {
-        picker := StickyPickerGui
-
-        try {
-            picker.GetPos(&StickyPickerLastX, &StickyPickerLastY, &width, &height)
-            IniWrite(width, StickyPickerSettingsFile, "StickyBrushPicker", "Width")
-            IniWrite(height, StickyPickerSettingsFile, "StickyBrushPicker", "Height")
-            IniWrite(StickyPickerLastX, StickyPickerSettingsFile, "StickyBrushPicker", "X")
-            IniWrite(StickyPickerLastY, StickyPickerSettingsFile, "StickyBrushPicker", "Y")
-        } catch as err {
-            ShowOSD("Could not save Sticky brush window size and position:`n" . err.Message, 3500)
-        }
-
-        if (IsObject(StickyPickerList)) {
-            row := 0
-            while (row := StickyPickerList.GetNext(row, "C")) {
-                if (StickyPickerRows.Has(row))
-                    checkedKeys.Push(StickyPickerRows[row])
-            }
-        }
-
-        StickyPickerGui := ""
-        StickyPickerList := ""
-        try picker.Destroy()
-    }
-
-    if (StickyPickerImageList) {
-        IL_Destroy(StickyPickerImageList)
-        StickyPickerImageList := 0
-    }
-    StickyPickerRows := Map()
-
-    if (checkedKeys.Length)
-        DeleteStickyPresetsBatch(checkedKeys)
-}
-DeleteStickyPresetsBatch(keys)
-{
-    global RecallDepth, RecallSerial
-
-    RecallDepth += 1
-    RecallSerial += 1
-    try {
-        DeleteStickyPresetsBatchCore(keys)
-    } finally {
-        RecallDepth := Max(0, RecallDepth - 1)
-        RecallSerial += 1
-        SetTimer RefreshStickySyncLight, -1
-    }
-}
-DeleteStickyPresetsBatchCore(keys)
-{
-    global StickyColors, StickyBrushInfo, FavoritesTargetGroup
-
-    groups := Map()
-    localOnlyKeys := []
-
-    ; Group the checked Stickys by brush.
-    for key in keys {
-        if (!StickyColors.Has(key))
-            continue
-
-        if (!StickyBrushInfo.Has(key)) {
-            localOnlyKeys.Push(key)
-            continue
-        }
-
-        info := StickyBrushInfo[key]
-        brushKey := info.HasOwnProp("brushKey") ? info.brushKey : key
-        fullName := info.fullName != "" ? info.fullName : info.name
-
-        if (!groups.Has(brushKey))
-            groups[brushKey] := {keys: [], fullName: fullName}
-
-        groups[brushKey].keys.Push(key)
-    }
-
-    brushesToRemove := []
-
-    ; If a brush keeps at least one unchecked Sticky,
-    ; only the checked Stickys are removed.
-    for brushKey, group in groups {
-        ids := FindStickyIdsForBrush(brushKey)
-        selectedIds := Map()
-
-        for key in group.keys
-            selectedIds[key] := true
-
-        hasUnselectedSticky := false
-        for id in ids {
-            if (!selectedIds.Has(id)) {
-                hasUnselectedSticky := true
-                break
-            }
-        }
-
-        if (hasUnselectedSticky) {
-            for key in group.keys
-                localOnlyKeys.Push(key)
-        } else {
-            brushesToRemove.Push(group)
-        }
-    }
-
-    ; Locally delete the Stickys of brushes that keep some.
-    for key in localOnlyKeys {
-        if (StickyColors.Has(key))
-            DeleteStickyTile(key, false)
-    }
-
-    if (!brushesToRemove.Length) {
-        if (localOnlyKeys.Length)
-            ShowOSD(localOnlyKeys.Length . " Sticky preset(s) removed.", 2500)
-        return
-    }
-
-    mainHwnd := GetMainNavWindowHwnd()
-    if (!mainHwnd) {
-        ShowOSD("Cannot find Rebelle's main window; remaining Stickys were kept.", 3500)
-        return
-    }
-
-    WinActivate("ahk_id " . mainHwnd)
-    if (!WinWaitActive("ahk_id " . mainHwnd, , 2)) {
-        ShowOSD("Rebelle could not be activated; remaining Stickys were kept.", 3500)
-        return
-    }
-
-    selectableBrushes := []
-    firstHeader := ""
-
-    ; For the multiple selection, keep only the brushes present
-    ; in Favorites > Sticky.
-    for group in brushesToRemove {
-        item := GetFavoriteGroupBrushItem(group.fullName, &membership, &header)
-
-        if (membership = "missing") {
-            ; The brush is already gone from Favorites > Sticky:
-            ; remove its checked local Stickys.
-            for key in group.keys {
-                if (StickyColors.Has(key))
-                    DeleteStickyTile(key, false)
-            }
-            continue
-        }
-
-        if (membership != "found" || !item) {
-            ShowOSD("Could not check Favorites > " . FavoritesTargetGroup
-                . "; some Stickys were kept.", 3500)
-            continue
-        }
-
-        if (!firstHeader)
-            firstHeader := header
-
-        selectableBrushes.Push(group)
-    }
-
-    if (!selectableBrushes.Length)
-        return
-
-    ShowOSD("Deleting from Favorites...", 6000)
-    try {
-        SelectFavoriteGroup(firstHeader)
-        Sleep 80
-		selectedItems := []
-
-        ; Select the first brush normally, then the following ones
-        ; with Ctrl+click to keep the multiple selection.
-        for index, group in selectableBrushes {
-            item := GetFavoriteGroupBrushItem(group.fullName, &membership, &header)
-            if (membership != "found" || !item)
-                throw Error("Could not find '" . group.fullName
-                    . "' in Favorites > " . FavoritesTargetGroup . ".")
-
-            if (index = 1) {
-                if (!IsBrushSelected(item))
-                    PerformUiaActionWithoutMouse(item, "select brush")
-            } else {
-                Send "{Ctrl down}"
-                try {
-                    item.Click("left", 1, "", "", false, 0)
-                } finally {
-                    Send "{Ctrl up}"
-                }
-            }
-
-            if (!WaitBrushSelected(item, 500))
-                throw Error("Could not select '" . group.fullName
-                    . "' in Favorites > " . FavoritesTargetGroup . ".")
-		selectedItems.Push(item)	
-        }
-    } catch as err {
-        ShowOSD(err.Message . " Remaining Stickys were kept.", 3500)
-        return
-    }
-
-    ; Last check before the delete shortcut: the selected and focused brushes must be the ones of Favorites.
-    if (!CanSendBrushDelete(selectedItems, &why)) {
-        ShowOSD("Not deleted (" . why . "); remaining Stickys were kept.", 3500)
-        return
-    }
-
-    ; Capture the windows before the shortcut to spot
-    ; Rebelle's deletion confirmation.
-    mainPid := WinGetPID("ahk_id " . mainHwnd)
-    windowsBefore := Map()
-    for existingHwnd in WinGetList("ahk_pid " . mainPid)
-        windowsBefore[existingHwnd] := true
-
-    Send "^{Backspace}"
-    Sleep 120
-
-    confirmationHwnd := WaitForRebelleConfirmation(mainHwnd, windowsBefore, 3000)
-    if (!confirmationHwnd) {
-        ShowOSD("Rebelle's deletion confirmation was not detected; Stickys were kept.", 3500)
-        return
-    }
-    ShowOSD("Confirm the deletion in Rebelle.", 6000)
-
-    if (!WinWaitClose("ahk_id " . confirmationHwnd, , 60)) {
-        ShowOSD("Deletion was not confirmed; Stickys were kept.", 3500)
-        return
-    }
-
-    ; Check each brush after the single confirmation.
-    removedBrushCount := 0
-    keptBrushCount := 0
-
-    for group in selectableBrushes {
-        removed := WaitForStickyFavoriteRemoval(group.fullName, 2500, &membership)
-
-        if (removed) {
-            for key in group.keys {
-                if (StickyColors.Has(key))
-                    DeleteStickyTile(key, false)
-            }
-            removedBrushCount += 1
-        } else {
-            ; If Rebelle kept the brush, keep its local Stickys.
-            keptBrushCount += 1
-        }
-    }
-
-    if (removedBrushCount && !keptBrushCount) {
-        ShowOSD(removedBrushCount . " brush(es) and their Sticky presets removed.", 3000)
-    } else if (removedBrushCount) {
-        ShowOSD(removedBrushCount . " brush(es) removed; "
-            . keptBrushCount . " brush(es) and their Stickys kept.", 3500)
-    } else {
-        ShowOSD("No brush was removed; the remaining Stickys were kept.", 3500)
-    }
-}
-
-AddStickyColorSwatch(imageList, hexColor)
-{
-    if (!RegExMatch(hexColor, "^[0-9A-Fa-f]{6}$"))
-        throw ValueError("Invalid Sticky color value.", -1, hexColor)
-
-    static tempDir := A_Temp . "\StickyBrushSwatches-" . DllCall("GetCurrentProcessId")
-    DirCreate(tempDir)
-    filePath := tempDir . "\swatch-" . A_TickCount . "-" . Random(100000, 999999) . ".bmp"
-    CreateStickySwatchBitmap(filePath, hexColor)
-    try {
-        iconIndex := IL_Add(imageList, filePath)
-        if (!iconIndex)
-            throw Error("Could not load a Sticky color swatch.")
-        return iconIndex
-    } finally {
-        try FileDelete(filePath)
-        try DirDelete(tempDir)
-    }
-}
-
-CreateStickySwatchBitmap(filePath, hexColor)
-{
-    width := 16
-    height := 16
-    stride := ((width * 3 + 3) // 4) * 4
-    pixelBytes := stride * height
-    bitmap := Buffer(54 + pixelBytes, 0)
-    NumPut("UShort", 0x4D42, bitmap, 0)
-    NumPut("UInt", bitmap.Size, bitmap, 2)
-    NumPut("UInt", 54, bitmap, 10)
-    NumPut("UInt", 40, bitmap, 14)
-    NumPut("Int", width, bitmap, 18)
-    NumPut("Int", height, bitmap, 22)
-    NumPut("UShort", 1, bitmap, 26)
-    NumPut("UShort", 24, bitmap, 28)
-    NumPut("UInt", pixelBytes, bitmap, 34)
-
-    red := Integer("0x" . SubStr(hexColor, 1, 2))
-    green := Integer("0x" . SubStr(hexColor, 3, 2))
-    blue := Integer("0x" . SubStr(hexColor, 5, 2))
-    Loop height {
-        y := A_Index - 1
-        Loop width {
-            x := A_Index - 1
-            offset := 54 + y * stride + x * 3
-            border := (x = 0 || y = 0 || x = width - 1 || y = height - 1)
-            NumPut("UChar", border ? 16 : blue, bitmap, offset)
-            NumPut("UChar", border ? 16 : green, bitmap, offset + 1)
-            NumPut("UChar", border ? 16 : red, bitmap, offset + 2)
-        }
-    }
-
-    file := FileOpen(filePath, "w")
-    if (!file)
-        throw OSError("Could not create a Sticky color swatch bitmap.")
-    try file.RawWrite(bitmap, bitmap.Size)
-    finally file.Close()
-}
-
 
 
 
@@ -2440,6 +2013,17 @@ ClearStickyUiaCache()
     FavoriteTabCache := ""
     RecentTabCache := ""
     FavoriteTabsWindowSig := ""
+}
+
+InvalidateStickyItemsAfterFavoriteRemoval()
+{
+    global StickyItemCache, StickyListCache, LastFavoriteGroupList
+    global StickyFavoritesCacheDirty
+
+    StickyItemCache := Map()
+    StickyListCache := ""
+    LastFavoriteGroupList := ""
+    StickyFavoritesCacheDirty := true
 }
 
 IsStickyItemValid(item, wanted)
@@ -2585,6 +2169,8 @@ SelectStickyBrush(info, brushKey)
         ClearStickyUiaCache()
         StickyCacheWindowSig := sig
     }
+    if (!docked)
+        ClearStickyUiaCache()
     favoritePanel := IsUiaElementAlive(StickyCategoryPanelCache) ? StickyCategoryPanelCache : ""
     if (!favoritePanel && !EnsureBrushCategoryVisible("FAVORITE", &favoritePanel))
         throw Error("Favorites could not be opened.")
@@ -2597,9 +2183,6 @@ SelectStickyBrush(info, brushKey)
     if (tabResult = 2)
         Sleep 120
 
-    if (docked && TrySelectStickyBrushFromCache(info, brushKey, true))
-        return
-
     categoryId := GetBrushCategoryPanelId("FAVORITE")
     header := IsFavoriteStickyHeaderValid(StickyGroupHeaderCache) ? StickyGroupHeaderCache : ""
     if (!header) {
@@ -2609,22 +2192,22 @@ SelectStickyBrush(info, brushKey)
             throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found.")
         StickyGroupHeaderCache := header
     }
-
-    if (docked) {
-        groupState := GetFavoriteGroupOpenStateFast(header)
-        if (groupState != 1) {
-            EnsureFavoriteGroupExpanded(header, false)
-            if (!IsFavoriteStickyHeaderValid(header)) {
-                box := GetFavoritesBox(categoryId)
-                header := box ? FindFavoriteGroupHeader(box) : ""
-                if (!header)
-                    throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found after opening it.")
-                StickyGroupHeaderCache := header
-            }
-            if (groupState = 0)
-                Sleep 80
+    groupState := GetFavoriteGroupOpenStateByHeight(header)
+    if (groupState != 1) {
+        groupState := EnsureFavoriteGroupOpen(header)
+        if (groupState = 2) {
+            box := GetFavoritesBox(categoryId)
+            header := box ? FindFavoriteGroupHeader(box) : ""
+            if (!header)
+                throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found after opening it.")
+            StickyGroupHeaderCache := header
+            Sleep 80
         }
     }
+
+    ; Open Sticky before clicking cached or hidden ListItems.
+    if (docked && groupState != 2 && TrySelectStickyBrushFromCache(info, brushKey, true))
+        return
 
     LastFavoriteGroupList := ""
 
@@ -2754,47 +2337,6 @@ GetFavoriteTabElements(&favoriteTab, &recentTab)
     return !!favoriteTab && !!recentTab
 }
 
-; Used only when creating a Sticky (before and after the paste). Returns 1 if
-; the group looked open, 2 if it was opened just now. Selecting an existing
-; Sticky does not rely on it : see SelectFavoriteBrushByOpeningGroup.
-EnsureFavoriteGroupExpanded(header, allowMouse := true)
-{
-    ; Cheap check first: the header alone. The row and its arrow images are
-    ; only searched when the header does not answer.
-    result := TryExpandFavoriteGroupCandidate(header)
-    if (result)
-        return result
-
-    candidates := []
-    try {
-        row := header.Parent
-        candidates.Push(row)
-        for image in row.FindAll({Type: "Image"}, 2)
-            candidates.Push(image)
-    }
-    for candidate in candidates {
-        result := TryExpandFavoriteGroupCandidate(candidate)
-        if (result)
-            return result
-    }
-
-    ; Last resort.
-    itemCount := CountGroupItems(header)
-    if (itemCount > 0)
-        return 1
-    if (itemCount < 0)
-        throw Error("Could not determine whether Favorites Sticky group is open.")
-    if (!allowMouse) {
-        row := header.Parent
-        if (row && TryExpandFavoriteGroupCandidate(row))
-            return 2
-        throw Error("Favorites Sticky group could not be opened without moving the mouse.")
-    }
-    ToggleFavoriteGroup(header)
-    Sleep 120
-    return 2
-}
-
 IsFavoriteStickyHeaderValid(header)
 {
     global FavoritesTargetGroup
@@ -2808,73 +2350,139 @@ IsFavoriteStickyHeaderValid(header)
     }
 }
 
-GetFavoriteGroupOpenStateFast(header)
+GetFavoriteGroupOpenStateByHeight(header, &diagnostic := "")
 {
-    if (!IsFavoriteStickyHeaderValid(header))
+    diagnostic := ""
+    if (!IsFavoriteStickyHeaderValid(header)) {
+        diagnostic := "invalid header"
         return -1
-
-    try {
-        if (header.IsExpandCollapsePatternAvailable) {
-            state := header.ExpandCollapsePattern.ExpandCollapseState
-            if (state = UIA.ExpandCollapseState.Expanded
-                || state = UIA.ExpandCollapseState.PartiallyExpanded)
-                return 1
-            if (state = UIA.ExpandCollapseState.Collapsed)
-                return 0
-        }
-    } catch {
     }
 
     try {
-        action := StrLower(Trim(header.LegacyIAccessibleDefaultAction))
-        if (InStr(action, "collapse"))
-            return 1
-        if (InStr(action, "expand"))
-            return 0
-    } catch {
+        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
+        if (!list) {
+            diagnostic := "list not found"
+            return -1
+        }
+        rect := list.Location
+        if (!IsNumber(rect.h)) {
+            diagnostic := "list height is not numeric"
+            return -1
+        }
+        diagnostic := "list height=" . rect.h
+        return rect.h > 0 ? 1 : 0
+    } catch as err {
+        diagnostic := "UIA exception: " . StrReplace(StrReplace(err.Message, "`r", " "), "`n", " ")
     }
     return -1
 }
 
-; Returns 0 if this element could not tell, 1 if already open, 2 if opened now.
-TryExpandFavoriteGroupCandidate(candidate)
+LogStickyGroupOpenFailure(trace, header, state, detail)
 {
+    global NavWinExe, StickyDisplayMode, CachedBrushPanelHwnd, FavoritesTargetGroup
+
+    activeHwnd := WinActive("ahk_group " . NavWinExe)
+    mainHwnd := GetMainNavWindowHwnd()
+    docked := mainHwnd && (CachedBrushPanelHwnd = mainHwnd)
+    headerHwnd := 0
+    headerName := ""
+    try headerHwnd := header.NativeWindowHandle
+    try headerName := header.Name
+
+    log := A_Temp . "\StickyGroupDebug.log"
+    entry := "----- " . A_Now . "`n"
+        . "Mode: " . StickyDisplayMode . "`n"
+        . "Group: " . FavoritesTargetGroup . "`n"
+        . "Docked brush panel: " . (docked ? "yes" : "no") . "`n"
+        . "Active Rebelle HWND: " . activeHwnd . "`n"
+        . "Main Rebelle HWND: " . mainHwnd . "`n"
+        . "Cached brush-panel HWND: " . CachedBrushPanelHwnd . "`n"
+        . "Header HWND: " . headerHwnd . "`n"
+        . "Header name: " . headerName . "`n"
+        . "Final state: " . state . " (" . detail . ")`n"
+        . trace . "`n"
     try {
-        if (candidate.IsExpandCollapsePatternAvailable) {
-            pattern := candidate.ExpandCollapsePattern
-            state := pattern.ExpandCollapseState
-            if (state = UIA.ExpandCollapseState.Collapsed) {
-                pattern.Expand()
-                start := A_TickCount
-                while (A_TickCount - start < 500) {
-                    if (pattern.ExpandCollapseState != UIA.ExpandCollapseState.Collapsed)
-                        return 2
-                    Sleep 20
-                }
-                throw Error("Favorites Sticky group did not open.")
-            }
-            if (state = UIA.ExpandCollapseState.Expanded
-                || state = UIA.ExpandCollapseState.PartiallyExpanded)
-                return 1
-        }
+        FileAppend(entry, log, "UTF-8")
     } catch as err {
-        if (InStr(err.Message, "did not open"))
-            throw err
+        OutputDebug("Could not write Sticky group diagnostic log: " . err.Message)
     }
-    try {
-        action := StrLower(Trim(candidate.LegacyIAccessibleDefaultAction))
-        if (InStr(action, "collapse"))
+}
+
+; Opens Sticky only when its list has no visible height.
+EnsureFavoriteGroupOpen(header)
+{
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    trace := ""
+    detail := ""
+    state := GetFavoriteGroupOpenStateByHeight(header, &detail)
+    trace .= "Initial state: " . state . " (" . detail . ")`n"
+    if (state = 1)
+        return 1
+
+    start := A_TickCount
+    freshHeader := ""
+    state := -1
+    while (A_TickCount - start < 300) {
+        box := GetFavoritesBox(categoryId)
+        freshHeader := box ? FindFavoriteGroupHeader(box) : ""
+        detail := ""
+        state := freshHeader ? GetFavoriteGroupOpenStateByHeight(freshHeader, &detail) : -1
+        if (!freshHeader)
+            detail := "fresh header not found"
+        trace .= "Poll " . (A_TickCount - start) . " ms: " . state
+            . " (" . detail . ")`n"
+        if (state = 1)
             return 1
-        if (InStr(action, "expand")) {
-            if (!candidate.Click())
-                throw Error("Could not expand Favorites Sticky group.")
-            return 2
-        }
-    } catch as err {
-        if (InStr(err.Message, "Could not expand"))
-            throw err
+        if (state = 0)
+            break
+        Sleep 25
     }
-    return 0
+    if (state != 0) {
+        logHeader := freshHeader ? freshHeader : header
+        LogStickyGroupOpenFailure(trace, logHeader, state, detail)
+        throw Error("Could not confirm the Sticky group is closed.")
+    }
+
+    ToggleFavoriteGroup(freshHeader)
+    start := A_TickCount
+    while (A_TickCount - start < 700) {
+        box := GetFavoritesBox(categoryId)
+        freshHeader := box ? FindFavoriteGroupHeader(box) : ""
+        if (freshHeader && GetFavoriteGroupOpenStateByHeight(freshHeader) = 1)
+            return 2
+        Sleep 25
+    }
+    throw Error("Favorites Sticky group did not open.")
+}
+
+; Opens Favorites > Sticky before a deletion selection.
+EnsureFavoriteStickyGroupOpen(&headerOut)
+{
+    global FavoritesTargetGroup, StickyGroupHeaderCache
+
+    headerOut := ""
+    if (!EnsureBrushCategoryVisible("FAVORITE", &panel))
+        throw Error("Could not open the Favorite brush category.")
+
+    tabResult := EnsureFavoriteTabSelected()
+    if (!tabResult)
+        throw Error("Could not open the Favorite tab.")
+    if (tabResult = 2)
+        Sleep 120
+
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    box := GetFavoritesBox(categoryId)
+    header := box ? FindFavoriteGroupHeader(box) : ""
+    if (!header)
+        throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found.")
+
+    EnsureFavoriteGroupOpen(header)
+    box := GetFavoritesBox(categoryId)
+    headerOut := box ? FindFavoriteGroupHeader(box) : ""
+    if (!headerOut)
+        throw Error("Favorites group '" . FavoritesTargetGroup . "' was lost after opening it.")
+    StickyGroupHeaderCache := headerOut
+    return true
 }
 
 EnsureBrushCategoryVisible(category, &categoryPanel)
@@ -2910,9 +2518,10 @@ RecallStickyBrush(key, hwnd, forceBrushSelect := false, colorOverride := "")
     global StickySequenceActive, ReturnGlobalColor, GlobalColor, ActiveStickyByBrush
     global LastObservedBrushKey, CachedBrushPanelHwnd, SyncAwaitingGesture
     global SpreadExitColor, StickyPaletteSelectionKey, StickyPaletteSelectionColor, StickyPaletteDotColors
-    global StickyPaletteResults
+    global StickyPaletteResults, StickyInfluenceColors
     global MiniPadTintColor
     global RecallDepth, RecallSerial, GlobalTileSelected, StickyDisplayMode, BrushListLastSource, LastRecallTick
+    global StickyGlobalTileKey
 
     if (!StickyBrushInfo.Has(key)) {
         ShowOSD("Sticky brush details are unavailable.", 2500)
@@ -2929,9 +2538,11 @@ RecallStickyBrush(key, hwnd, forceBrushSelect := false, colorOverride := "")
             hwnd := GetNavWindowHwnd()
         if (!hwnd)
             throw Error("Rebelle window was not found.")
-        if (!WinActive("ahk_id " . hwnd)) {
-            WinActivate("ahk_id " . hwnd)
-            if (!WinWaitActive("ahk_id " . hwnd, , 2))
+        activateHwnd := (CachedBrushPanelHwnd && WinExist("ahk_id " . CachedBrushPanelHwnd))
+            ? CachedBrushPanelHwnd : hwnd
+        if (!WinActive("ahk_id " . activateHwnd)) {
+            WinActivate("ahk_id " . activateHwnd)
+            if (!WinWaitActive("ahk_id " . activateHwnd, , 2))
                 throw Error("Rebelle did not become active.")
         }
 
@@ -2939,7 +2550,7 @@ RecallStickyBrush(key, hwnd, forceBrushSelect := false, colorOverride := "")
             && GetStickyModeKey(CachedBrushInfo) = "") {
             liveHex := ""
             if (TryReadCurrentHex(&liveHex)
-                && MirrorMiniGlobalColorFromLive(CachedBrushInfo.key, liveHex)) {
+                && MirrorGlobalColorFromLive(CachedBrushInfo.key, liveHex)) {
                 RefreshStickyTileRow()
                 SaveStickyPresets()
             }
@@ -2973,7 +2584,7 @@ RecallStickyBrush(key, hwnd, forceBrushSelect := false, colorOverride := "")
         StickyPaletteSelectionKey := key
         StickyPaletteSelectionColor := applyColor
         if (!StickySequenceActive) {
-            ReturnGlobalColor := GlobalColor
+            ReturnGlobalColor := GetStickyPaletteDotColor(StickyGlobalTileKey)
             StickySequenceActive := true
             SpreadExitColor := ""
             SaveStickyPresets()
@@ -3170,7 +2781,7 @@ PerformUiaActionWithoutMouse(el, actionDescription)
         throw Error("UI Automation could not " . actionDescription . " without mouse input.")
 }
 
-SelectBrush(info, key, activateWithMouse := false)
+SelectBrush(info, key, activateWithMouse := false, knownPanel := "")
 {
     global BrushUiaCache, CategorySwitched
 
@@ -3183,7 +2794,7 @@ SelectBrush(info, key, activateWithMouse := false)
         || BrushUiaCache.Has(buttonKey)
     CategorySwitched := false
     try {
-        SelectBrushOnce(info, key, activateWithMouse)
+        SelectBrushOnce(info, key, activateWithMouse, knownPanel)
         return
     } catch as err {
         if (!hadCache)
@@ -3197,9 +2808,10 @@ SelectBrush(info, key, activateWithMouse := false)
     SelectBrushOnce(info, key, activateWithMouse)
 }
 
-SelectBrushOnce(info, key, activateWithMouse := false)
+SelectBrushOnce(info, key, activateWithMouse := false, knownPanel := "")
 {
     global BrushUiaCache, CategorySwitched, CachedBrushInfo
+    global FavoritesTargetGroup
 
     categoryId := GetBrushCategoryPanelId(info.category)
     panelKey := "panel|" . info.category
@@ -3213,8 +2825,11 @@ SelectBrushOnce(info, key, activateWithMouse := false)
         SafeMapDelete(BrushUiaCache, panelKey)
         SafeMapDelete(BrushUiaCache, itemKey)
     }
+    if (!categoryPanel && knownPanel && IsUiaElementAlive(knownPanel))
+        categoryPanel := knownPanel
     if (!categoryPanel)
         categoryPanel := FindBrushCategoryPanel(categoryId)
+    TMark("  sel: find category panel")
 
     if (!categoryPanel && TrySwitchCategoryByShortcut(info.category, categoryId, &categoryPanel)) {
         CategorySwitched := true
@@ -3243,6 +2858,27 @@ SelectBrushOnce(info, key, activateWithMouse := false)
     }
     if (!categoryPanel)
         throw Error("Brush category panel was not found: " . info.category)
+
+    if (info.group != "") {
+        if (StrLower(info.category) != "favorite"
+            || NormalizeBrushName(info.group) != NormalizeBrushName(FavoritesTargetGroup))
+            throw Error("Unexpected brush group for Favorites selection: " . info.group)
+
+        groupHeader := categoryPanel.FindFirst({Name: info.group, Type: "Text"})
+        if (!groupHeader)
+            throw Error("Brush group was not found: " . info.group)
+        TMark("  sel: find group header")
+        openResult := EnsureFavoriteGroupOpen(groupHeader)
+        TMark("  sel: EnsureFavoriteGroupOpen")
+
+        ; Already open (1): the panel is unchanged. Only re-read it after we opened the group.
+        if (openResult != 1 || !IsUiaElementAlive(categoryPanel))
+            categoryPanel := FindBrushCategoryPanel(categoryId)
+        TMark("  sel: re-find panel")
+        if (!categoryPanel)
+            throw Error("Favorites panel disappeared after opening Sticky.")
+        SafeMapDelete(BrushUiaCache, itemKey)
+    }
     BrushUiaCache[panelKey] := categoryPanel
 
     if (CategorySwitched)
@@ -3250,39 +2886,14 @@ SelectBrushOnce(info, key, activateWithMouse := false)
     brush := GetCachedBrushItem(itemKey, info.name)
     if (!brush)
         brush := FindBrushListItem(categoryPanel, info.name)
+    TMark("  sel: find brush item")
     if (brush && CategorySwitched)
         WaitUiaElementSettled(brush, 500)
+    TMark("  sel: WaitUiaElementSettled")
     if (brush && (activateWithMouse || !IsBrushSelected(brush)))
         SelectBrushItem(brush, activateWithMouse, 250)
+    TMark("  sel: SelectBrushItem (click+wait)")
 
-    if ((!brush || !IsBrushSelected(brush)) && info.group != "") {
-        groupHeader := categoryPanel.FindFirst({Name: info.group, Type: "Text"})
-        if (!groupHeader)
-            throw Error("Brush group was not found: " . info.group)
-        headerImages := groupHeader.Parent.FindAll({Type: "Image"}, 2)
-        if (headerImages.Length = 0)
-            throw Error("The group header arrow image was not found.")
-        ; The arrow is a plain image : a UIA action does nothing on it, only a
-        ; real click opens the group (as in the older working version).
-        headerImages[1].Click("left", 1, "", "", false, 0)
-
-        Sleep 150
-        brush := ""
-        Loop 6 {
-            categoryPanel := FindBrushCategoryPanel(categoryId)
-            if (!categoryPanel)
-                throw Error("Brush category panel disappeared after opening the group.")
-            brush := FindBrushListItem(categoryPanel, info.name)
-            if (brush)
-                break
-            Sleep 50
-        }
-        if (!brush)
-            throw Error("Brush was not found after opening the group: " . info.name)
-        BrushUiaCache[panelKey] := categoryPanel
-        if (activateWithMouse || !IsBrushSelected(brush))
-            SelectBrushItem(brush, activateWithMouse, 400)
-    }
     if (!brush)
         throw Error("Brush was not found in the category: " . info.name)
 
@@ -3897,7 +3508,7 @@ StickyTileMouseUp(wParam, lParam, msg, hwnd)
     }
     if (action = "delete") {
         if (key != StickyGlobalTileKey)
-            DeleteStickyPreset(key)
+            DeleteStickyPadLocal(key)             ; local only: the brush stays in Favorites > Sticky (see CleanStickyFavorites)
         return 0
     }
     if (action = "edit") {
@@ -3922,20 +3533,24 @@ StickyTileMouseUp(wParam, lParam, msg, hwnd)
     return 0
 }
 
-SelectGlobalSticky()
+SelectGlobalSticky(color := "")
 {
     global GlobalColor, StickySequenceActive, ReturnGlobalColor, ActiveStickyKey
     global CachedBrushInfo, LastObservedBrushKey, SpreadExitColor
     global GlobalTileSelected, StickyGlobalTileKey
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor, GlobalColorBase
 
-    if !ApplyGlobalColor(GlobalColor)
+    if (color = "")
+        color := GetStickyPaletteDotColor(StickyGlobalTileKey)
+    if !ApplyGlobalColor(color)
         return false
+    RememberStickyPaletteDotColor(StickyGlobalTileKey, color)
+    SaveStickyPresets()
     GlobalColorBase := ""
     StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
     GlobalTileSelected := true      ; explicit: edits now go to the global values
     SetMiniPadSource(StickyGlobalTileKey)
-    InvalidateMiniGlobalColorSample()
+    InvalidateGlobalColorSample()
     StickySequenceActive := false
     ReturnGlobalColor := ""
     SpreadExitColor := ""
@@ -3952,19 +3567,29 @@ EditStickyTileColor(key)
     global StickyGlobalTileKey, StickyColors, ActiveStickyKey
     global StickyPaletteResults, StickyInfluenceColors, StickyPaletteDotColors
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor
-    global GlobalColor, ReturnGlobalColor, StickySequenceActive
+    global GlobalColor, GlobalColorBase, GlobalTileSelected, ReturnGlobalColor, StickySequenceActive
+    global BigInfluenceMemory
 
     if (key = StickyGlobalTileKey) {
-        if (!TryReadCurrentHex(&color)) {
-            ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
+        color := GetStickyPaletteDotColor(key)
+        if (GlobalTileSelected && !ApplyGlobalColor(color))
             return
-        }
         GlobalColor := color
+        if (StickyPaletteResults.Has(key))
+            StickyPaletteResults.Delete(key)
+        if (StickyInfluenceColors.Has(key))
+            StickyInfluenceColors.Delete(key)
+        if (BigInfluenceMemory.Has(key))
+            BigInfluenceMemory.Delete(key)
+        GlobalColorBase := ""
+        RememberStickyPaletteDotColor(key, color)
+        if (StickyPaletteSelectionKey = key)
+            StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
         if (StickySequenceActive)
             ReturnGlobalColor := color
         SaveStickyPresets()
         RefreshStickyTileRow()
-        ShowOSD("Global color saved: #" . color, 1200)
+        ShowOSD("Global color updated: #" . color, 1200)
         return
     }
     if (!StickyColors.Has(key))
@@ -3997,7 +3622,6 @@ EditStickyTileColor(key)
         StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
     SaveStickyPresets()
     RefreshStickyTileRow()
-    RefreshStickyList()
     ShowOSD("Sticky color saved: #" . color, 1500)
 }
 
@@ -4039,7 +3663,6 @@ UpdateSelectedStickyFromCurrent(key)
 
     SaveStickyPresets()
     RefreshStickyTileRow()
-    RefreshStickyList()
     ShowOSD("Sticky updated: " . StickyBrushInfo[key].name, 1500)
 }
 
@@ -4113,138 +3736,247 @@ FinishStickyTileMove()
     SetTimer TrackStickyTileMove, 0
     SaveStickyPresets()
 }
-; Pause the periodic sync during the deletion: selecting the brush in Favorites changes
-; the current brush, and the sync would otherwise apply its sticky (slow UIA writes) in
-; the middle of the operation.
-DeleteStickyPreset(key)
+; Alt + double click: removes the pad locally. Deleting the last pad of a brush leaves that brush
+; in Favorites > Sticky, so it is counted; every StickyOrphanReminderStep of them, remind the user.
+DeleteStickyPadLocal(key)
+{
+    global StickyBrushInfo, StickyOrphanCount, StickyOrphanReminderStep
+
+    isLastPad := false
+    if (StickyBrushInfo.Has(key)) {
+        info := StickyBrushInfo[key]
+        brushKey := info.HasOwnProp("brushKey") ? info.brushKey : key
+        isLastPad := FindStickyIdsForBrush(brushKey).Length <= 1
+    }
+    DeleteStickyTile(key, false)
+    if (!isLastPad)
+        return
+
+    StickyOrphanCount += 1
+    SaveStickyPresets()
+    if (Mod(StickyOrphanCount, StickyOrphanReminderStep) = 0)
+        ShowOSD(StickyOrphanCount . " brushes (in Favorite Sticky group) might have no Sticky pad.`nUse 'Clean Sticky Favorites' in the tray menu.", 5000)
+}
+
+; Deletes, in one batch, the brushes of Favorites > Sticky that no Sticky pad uses anymore.
+; Only the Sticky group of the Favorite category is ever read or selected.
+CleanStickyFavorites()
 {
     global RecallDepth, RecallSerial
+    static busy := false
 
+    if (busy)
+        return
+    busy := true
     RecallDepth += 1
     RecallSerial += 1
     try {
-        DeleteStickyPresetCore(key)
+        CleanStickyFavoritesCore()
     } finally {
+        busy := false
         RecallDepth := Max(0, RecallDepth - 1)
         RecallSerial += 1
         SetTimer RefreshStickySyncLight, -1
     }
 }
-DeleteStickyPresetCore(key)
+
+CleanStickyFavoritesCore(isRetry := false)
 {
-    global StickyColors, StickyBrushInfo
-    global FavoritesTargetGroup
-    global CachedBrushPanelHwnd, StickyCategoryPanelCache, StickyItemCache
+    global StickyBrushInfo, FavoritesTargetGroup, StickyGroupHeaderCache
 
-    if (!StickyColors.Has(key))
-        return
-    if (!StickyBrushInfo.Has(key)) {
-        DeleteStickyTile(key)
-        return
+    ; Brush names still used by a pad.
+    used := Map()
+    for stickyId, info in StickyBrushInfo {
+        if (!IsObject(info))
+            continue
+        name := ""
+        if (info.HasOwnProp("fullName") && info.fullName != "")
+            name := info.fullName
+        else if (info.HasOwnProp("name"))
+            name := info.name
+        if (name != "")
+            used[NormalizeBrushName(name)] := true
     }
 
-    info := StickyBrushInfo[key]
-    brushKey := info.HasOwnProp("brushKey") ? info.brushKey : key
-    ids := FindStickyIdsForBrush(brushKey)
-    if (ids.Length > 1) {
-        DeleteStickyTile(key)
-        return
-    }
-
-    fullName := info.fullName != "" ? info.fullName : info.name
     mainHwnd := GetMainNavWindowHwnd()
     if (!mainHwnd) {
-        ShowOSD("Cannot find Rebelle's main window; Sticky was kept.", 3000)
+        ShowOSD("Cannot find Rebelle's main window.", 3000)
         return
     }
     WinActivate("ahk_id " . mainHwnd)
     if (!WinWaitActive("ahk_id " . mainHwnd, , 2)) {
-        ShowOSD("Rebelle could not be activated; Sticky was kept.", 3000)
+        ShowOSD("Rebelle could not be activated.", 3000)
         return
     }
 
-    ShowOSD("Deleting from Favorites...", 6000)
-    item := ""
-    ; Fast path, the cache of the Sticky click: the item cached for this brush, still valid and visible.
-    if (CachedBrushPanelHwnd = mainHwnd && IsUiaElementAlive(StickyCategoryPanelCache)) {
-        try {
-            cachedItem := GetStickyItemFromCache(NormalizeBrushName(fullName))
-            if (cachedItem) {
-                cachedItem.Click("left", 1, "", "", false, 0)
-                if (WaitBrushSelected(cachedItem, 500))
-                    item := cachedItem
+    ShowOSD("Looking for orphan brushes...", 3000)
+    try {
+        EnsureFavoriteStickyGroupOpen(&header)
+    } catch as err {
+        ShowOSD(err.Message, 3500)
+        return
+    }
+    StickyGroupHeaderCache := header
+    if (!IsFavoriteStickyHeaderValid(header)) {
+        ShowOSD("Could not check Favorites > " . FavoritesTargetGroup . ".", 3500)
+        return
+    }
+
+    ; One read of the group: keep the brushes without any pad.
+    orphans := []
+    list := ""
+    try {
+        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
+        if (!list)
+            throw Error("list not found")
+        for item in list.FindAll({Type: "ListItem"}) {
+            try {
+                itemName := item.Name
+                if (itemName != "" && !used.Has(NormalizeBrushName(itemName)))
+                    orphans.Push({name: itemName, item: item})
             }
-        } catch {
         }
+    } catch {
+        ShowOSD("Could not read Favorites > " . FavoritesTargetGroup . ".", 3500)
+        return
     }
-    if (!item) {
-        item := GetFavoriteGroupBrushItem(fullName, &membership, &header)
-        if (membership = "unknown") {
-            ShowOSD("Could not check Favorites > " . FavoritesTargetGroup
-                . "; Sticky was kept.", 3500)
-            return
-        }
-        if (membership = "missing") {
-            DeleteStickyTile(key, false)
-            ShowOSD("Sticky removed; its brush was not in Favorites > "
-                . FavoritesTargetGroup . ".", 3000)
-            return
-        }
-
-        try {
-            SelectFavoriteGroup(header)
-            Sleep 80
-            item := GetFavoriteGroupBrushItem(fullName, &membership, &header)
-            if (membership != "found" || !item)
-                throw Error("Brush is no longer in Favorites > " . FavoritesTargetGroup . ".")
-            item.Click("left", 1, "", "", false, 0)
-            if (!WaitBrushSelected(item, 500))
-                throw Error("Could not select the brush in Favorites > " . FavoritesTargetGroup . ".")
-        } catch as err {
-            ShowOSD(err.Message . " Sticky was kept.", 3500)
-            return
-        }
-    }
-
-    ; Last check before the delete shortcut: the selected and focused brush must be the one of Favorites.
-    if (!CanSendBrushDelete([item], &why)) {
-        ShowOSD("Not deleted (" . why . "); Sticky was kept.", 3500)
+    if (!orphans.Length) {
+        ResetStickyOrphanCount(0)
+        ShowOSD("No orphan brush in Favorites > " . FavoritesTargetGroup . ".", 2500)
         return
     }
 
-    mainPid := WinGetPID("ahk_id " . mainHwnd)
-    windowsBefore := Map()
-    for existingHwnd in WinGetList("ahk_pid " . mainPid)
-        windowsBefore[existingHwnd] := true
+    ShowOSD("Selecting " . orphans.Length . " orphan brush(es)...", 3000)
+    selectedItems := []
+    expectedNames := []
+    try {
+        SelectFavoriteGroup(header)
+        Sleep 80
+        try list.SetFocus()                 ; the keyboard focus must be in the Favorites list, not on the canvas
+        for index, orphan in orphans {
+            item := orphan.item
+            if (!IsUiaElementAlive(item)) {
+                item := FindStickyFavoriteBrushItem(orphan.name, &membership, &header)
+                if (membership != "found" || !item)
+                    throw Error("Could not find '" . orphan.name . "' in Favorites > "
+                        . FavoritesTargetGroup . ".")
+            }
+            ; First brush: normal click; the following ones: Ctrl+click (multiple selection).
+            if (index = 1) {
+                item.Click("left", 1, "", "", false, 0)
+            } else {
+                Send "{Ctrl down}"
+                try {
+                    item.Click("left", 1, "", "", false, 0)
+                } finally {
+                    Send "{Ctrl up}"
+                }
+            }
+            if (!WaitBrushSelected(item, 500))
+                throw Error("Could not select '" . orphan.name . "' in Favorites > "
+                    . FavoritesTargetGroup . ".")
+            selectedItems.Push(item)
+            expectedNames.Push(orphan.name)
+        }
+    } catch as err {
+        ShowOSD(err.Message . " Nothing was deleted.", 3500)
+        return
+    }
+
+    ; Last check before the delete shortcut (Favorites panel, selection and keyboard focus).
+    ; Selecting a different brush makes Rebelle give the focus back to the canvas, so the focus
+    ; is recovered here without losing the multiple selection. The check stays the safety net.
+    start := A_TickCount
+    why := ""
+    attempt := 0
+    while (!CanSendBrushDelete(selectedItems, &why, "Clean Sticky Favorites")) {
+        if (A_TickCount - start >= 1500) {
+            ; A second pass from scratch has always worked after a first failure: try it once.
+            if (!isRetry) {
+                Sleep 150
+                CleanStickyFavoritesCore(true)
+                return
+            }
+            focusInfo := ""
+            try {
+                f := UIA.GetFocusedElement()
+                focusInfo := " | focus: " . f.AutomationId . " / " . f.Type
+            }
+            ShowOSD("Not deleted (" . why . ")" . focusInfo . ".", 5000)
+            return
+        }
+        attempt += 1
+        lastItem := selectedItems[selectedItems.Length]
+        try {
+            if (attempt = 1) {
+                list.SetFocus()
+            } else if (selectedItems.Length = 1) {
+                ; Already selected brush: a plain click only gives the focus back to the list.
+                lastItem.Click("left", 1, "", "", false, 0)
+            } else if (attempt = 2) {
+                ; Deselect, then reselect the last brush with Ctrl+click: the brush is already the
+                ; current one, so the focus stays in the list.
+                Send "{Ctrl down}"
+                try {
+                    lastItem.Click("left", 1, "", "", false, 0)
+                    Sleep 60
+                    lastItem.Click("left", 1, "", "", false, 0)
+                } finally {
+                    Send "{Ctrl up}"
+                }
+                WaitBrushSelected(lastItem, 500)
+            } else {
+                list.SetFocus()
+            }
+        }
+        Sleep 80
+    }
 
     Send "^{Backspace}"
     Sleep 120
-    confirmationHwnd := WaitForRebelleConfirmation(mainHwnd, windowsBefore, 3000)
+    confirmationHwnd := WaitForRebelleConfirmation(mainHwnd, expectedNames, 3000)
     if (!confirmationHwnd) {
-        ShowOSD("Rebelle's deletion confirmation was not detected; Sticky was kept.", 3500)
+        ShowOSD("Rebelle's deletion confirmation was not detected; nothing was deleted.", 3500)
         return
     }
-    ShowOSD("Confirm the deletion in Rebelle.", 6000)
-
     if (!WinWaitClose("ahk_id " . confirmationHwnd, , 60)) {
-        ShowOSD("Deletion was not confirmed; Sticky was kept.", 3500)
+        ShowOSD("Deletion was not confirmed.", 3500)
         return
     }
 
-    itemGone := WaitStickyItemGone(item, fullName, 2500)
-    removedFromGroup := WaitForStickyFavoriteRemoval(fullName, 1500, &membership, itemGone)
-    if (removedFromGroup && StickyItemCache.Has(NormalizeBrushName(fullName)))
-        StickyItemCache.Delete(NormalizeBrushName(fullName))
-    if (removedFromGroup) {
-        DeleteStickyTile(key, false)
-        ShowOSD("Sticky and its brush were removed from Favorites > "
-            . FavoritesTargetGroup . ".", 3000)
-    } else if (membership = "found") {
-        ShowOSD("Brush remains in Favorites > " . FavoritesTargetGroup
-            . "; Sticky was kept.", 3500)
-    } else {
-        ShowOSD("Could not confirm the deletion; Sticky was kept.", 3500)
+    ; The confirmation modal swallowed the key-up events of "^{Backspace}"
+    ; above, so Rebelle/Qt keeps a stale chord: pressing Ctrl alone later
+    ; reformed Ctrl+Backspace and reopened the deletion dialog. Any key
+    ; event resynchronizes Qt, so purge the stuck keys, then send one
+    ; complete press/release of an inert key (F24 is unused here) to force
+    ; that resync while the focus is back in Rebelle's main window.
+    if (WinActive("ahk_id " . mainHwnd)) {
+        Send "{Backspace up}"
+        Sleep 10
+        Send "{Ctrl up}"
+        Sleep 10
+        Send "{F24}"
+        Sleep 40
     }
+
+    ; Count what Rebelle really removed.
+
+    removed := 0
+    for orphan in orphans {
+        if (WaitForStickyFavoriteRemoval(orphan.name, 1000, &membership))
+            removed += 1
+    }
+    InvalidateStickyItemsAfterFavoriteRemoval()
+    ResetStickyOrphanCount(orphans.Length - removed)
+    ShowOSD(removed . " orphan brush(es) removed from Favorites > " . FavoritesTargetGroup . ".", 3000)
+}
+
+ResetStickyOrphanCount(remaining)
+{
+    global StickyOrphanCount
+
+    StickyOrphanCount := Max(0, remaining)
+    SaveStickyPresets()
 }
 
 ; True when el, or one of its ancestors, has this AutomationId.
@@ -4267,7 +3999,7 @@ UiaHasAncestorId(el, automationId)
 ; Everything must point at Favorites: the brushes to delete are selected and inside the Favorites panel (never a
 ; brush of its original category), Favorites (not Recent) is the displayed view, and the keyboard focus is inside
 ; the Favorites panel. At the slightest doubt nothing is deleted.
-CanSendBrushDelete(items, &reason)
+CanSendBrushDelete(items, &reason, source := "")
 {
     global NavWinExe
 
@@ -4298,49 +4030,81 @@ CanSendBrushDelete(items, &reason)
     }
     focused := ""
     try focused := UIA.GetFocusedElement()
-    if (!focused || !UiaHasAncestorId(focused, favoriteId)) {
+    focusInFavorites := focused && UiaHasAncestorId(focused, favoriteId)
+    ; LogStickyDeleteFocus(source, items, focused, favoriteId, focusInFavorites)
+    if (!focusInFavorites) {
         reason := "the keyboard focus is not in Favorites"
         return false
     }
     return true
 }
 
-; Cheap probe (one property read per try): the clicked item is gone, or shows another brush, once Rebelle has
-; removed the brush.
-WaitStickyItemGone(item, brushName, timeoutMs)
+/* Temporarily disabled focus logging.
+LogStickyDeleteFocus(source, items, focused, favoriteId, focusInFavorites)
 {
-    wanted := NormalizeBrushName(brushName)
-    start := A_TickCount
-    while (A_TickCount - start < timeoutMs) {
-        try {
-            if (NormalizeBrushName(item.Name) != wanted)
-                return true
-        } catch {
-            return true      ; the element no longer exists
-        }
-        Sleep 50
-    }
-    return false
-}
+    activeHwnd := WinActive("A")
+    try activeTitle := WinGetTitle("ahk_id " . activeHwnd)
+    catch
+        activeTitle := ""
 
-; itemGone (optional): result of WaitStickyItemGone. When given, "missing" because the group header was not
-; found only counts if the clicked item is really gone (a passing UIA failure must not look like a removal).
-WaitForStickyFavoriteRemoval(brushName, timeoutMs, &status, itemGone := "")
+    targetText := ""
+    for item in items {
+        name := "", automationId := "", type := ""
+        try name := item.Name
+        try automationId := item.AutomationId
+        try type := item.Type
+        targetText .= "Target: " . name . " | " . type . " | " . automationId . "`n"
+    }
+
+    focusText := "<none>"
+    if (focused) {
+        focusText := ""
+        current := focused
+        Loop 12 {
+            name := "", automationId := "", type := ""
+            try name := current.Name
+            try automationId := current.AutomationId
+            try type := current.Type
+            focusText .= "  " . name . " | " . type . " | " . automationId . "`n"
+            try current := current.Parent
+            catch
+                break
+        }
+    }
+
+    log := A_Temp . "\BrushPadStickyDeleteFocus.log"
+    try FileAppend("-----`nTime: " . A_Now . "`nSource: " . source
+        . "`nActive HWND: " . activeHwnd . "`nActive title: " . activeTitle
+        . "`nFavorite AutomationId: " . favoriteId
+        . "`nFocus in Favorites: " . (focusInFavorites ? "yes" : "no")
+        . "`n" . targetText . "Focused element and ancestors:`n" . focusText . "`n"
+        , log, "UTF-8")
+}
+*/
+
+; Confirms removal with repeated fresh searches of Favorites > Sticky.
+WaitForStickyFavoriteRemoval(brushName, timeoutMs, &status)
 {
     global LastFavoriteGroupList
 
     start := A_TickCount
+    missingReads := 0
     loop {
-        GetFavoriteGroupBrushItem(brushName, &status, &header)
-        if (status = "missing" && (itemGone = "" || itemGone || IsObject(LastFavoriteGroupList)))
-            return true
+        FindStickyFavoriteBrushItem(brushName, &status, &header)
+        if (status = "missing" && IsObject(LastFavoriteGroupList)) {
+            missingReads += 1
+            if (missingReads >= 2)
+                return true
+        } else {
+            missingReads := 0
+        }
         if (A_TickCount - start >= timeoutMs)
             return false
         Sleep 120
     }
 }
 
-WaitForRebelleConfirmation(mainHwnd, windowsBefore, timeoutMs)
+WaitForRebelleConfirmation(mainHwnd, expectedNames, timeoutMs)
 {
     try pid := WinGetPID("ahk_id " . mainHwnd)
     catch
@@ -4348,16 +4112,42 @@ WaitForRebelleConfirmation(mainHwnd, windowsBefore, timeoutMs)
 
     start := A_TickCount
     while (A_TickCount - start < timeoutMs) {
-        hwnd := WinActive("A")
-        if (hwnd && hwnd != mainHwnd && !windowsBefore.Has(hwnd)) {
-            try {
-                if (WinGetPID("ahk_id " . hwnd) = pid)
-                    return hwnd
-            }
-        }
+        for hwnd in WinGetList("ahk_pid " . pid)
+            if (IsRebelleDeleteConfirmation(hwnd, pid, expectedNames))
+                return hwnd
         Sleep 50
     }
     return 0
+}
+
+IsRebelleDeleteConfirmation(hwnd, expectedPid, expectedNames)
+{
+    try {
+        if (WinGetPID("ahk_id " . hwnd) != expectedPid)
+            return false
+
+        root := UIA.ElementFromHandle(hwnd)
+        if (root.Type != 50032 || root.AutomationId != "MainWindow.MessageBox"
+            || root.ClassName != "QMessageBox")
+            return false
+
+        label := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_label"})
+        if (!label)
+            return false
+
+        message := NormalizeBrushName(label.Name)
+        if (!expectedNames.Length)
+            return false
+        for brushName in expectedNames
+            if (!InStr(message, NormalizeBrushName(brushName)))
+                return false
+
+        buttonBox := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_buttonbox"
+            , ClassName: "QDialogButtonBox"})
+        return buttonBox && buttonBox.FindAll({Type: "Button"}).Length = 3
+    } catch {
+        return false
+    }
 }
 
 DeleteStickyTile(key, showMessage := true)
@@ -4407,7 +4197,6 @@ DeleteStickyTile(key, showMessage := true)
         RefreshStickyTileRow()
     }
     SaveStickyPresets()
-    RefreshStickyList()
     if (showMessage) {
         if IsObject(info)
             ShowOSD("Sticky removed: " . info.category . " / " . info.name, 2500)
@@ -4627,14 +4416,16 @@ DestroyStickyCmdStrip(strip, surface)
 UpdateBigStickyColor(key, color)
 {
     global BigStickyWindows, BigStickyDots, StickyColors, StickyPaletteResults, StickyInfluenceColors
-    global GlobalColorBase, GlobalColor, StickyGlobalTileKey
+    global GlobalColor, StickyGlobalTileKey
 
     if BigStickyWindows.Has(key) {
         old := ""
         newColor := "", influenceColor := "", paletteLayout := false
         if (key = StickyGlobalTileKey) {
-            old := GlobalColorBase
-            newColor := GlobalColor
+            old := GlobalColor
+            newColor := StickyPaletteResults.Has(key) ? StickyPaletteResults[key] : ""
+            influenceColor := StickyInfluenceColors.Has(key) ? StickyInfluenceColors[key] : ""
+            paletteLayout := true
         } else if StickyColors.Has(key) {
             old := StickyColors[key]
             newColor := StickyPaletteResults.Has(key) ? StickyPaletteResults[key] : ""
@@ -4642,19 +4433,12 @@ UpdateBigStickyColor(key, color)
             paletteLayout := true
         }
         surface := BigStickyWindows[key]
-        ; left half: color before the change; right half: the color being edited
-        if (key = StickyGlobalTileKey && (old = "" || NormalizeStickyHexColor(old) = NormalizeStickyHexColor(color))) {
-            if !RenderBigStickySurface(surface, color)
-                return false
-        } else if (key = StickyGlobalTileKey) {
-            if !RenderBigStickySurface(surface, old, color)
-                return false
-        } else if !RenderBigStickySurface(surface, old, newColor, influenceColor, paletteLayout)
+        if !RenderBigStickySurface(surface, old, newColor, influenceColor, paletteLayout)
             return false
     }
     if BigStickyDots.Has(key) {
         dot := BigStickyDots[key]
-        shown := key != StickyGlobalTileKey ? GetStickyPaletteDotColor(key) : color
+        shown := GetStickyPaletteDotColor(key)
         applied := BlendColorWithWhite(shown, dot.opacity)
         PaintDotWindow(dot.gui.Hwnd, shown, applied)
         dot.color := shown
@@ -4844,23 +4628,18 @@ CreateStickyCmdStrip(x, y)
     }
 }
 
-; Zones of the command strip (add, edit, delete, spread) that show the alternative picture.
-; - Edit: unavailable, i.e. the rule HandleStickyAction applies at click time (Global selected, or the
-;   current brush has no selected Sticky). It only uses what is already in memory (the brush cached by
-;   the sync timer), so it costs a few lookups. It is a hint only: the click still checks with a fresh
-;   read of the brush and never relies on this state.
-; - Spread: ON.
-; - Add: unavailable when no brush is known or its category is not in the white list.
-; - Delete: same rule as Edit.
+; Edit stays available for selected Global or Sticky; Delete requires a selected Sticky.
 ; "No brush known" = nothing cached, or the last periodic read found none (tool without brush).
 GetStickyCmdAltZones()
 {
-    global SpreadStickyColorEnabled, CachedBrushInfo, BrushReadFailed
+    global SpreadStickyColorEnabled, CachedBrushInfo, BrushReadFailed, GlobalTileSelected
 
     brush := BrushReadFailed ? "" : CachedBrushInfo
     addUnavailable := !IsStickyCategoryAllowed(brush)
-    editUnavailable := GetStickyModeKey(brush) = ""
-    return [addUnavailable, editUnavailable, editUnavailable, SpreadStickyColorEnabled ? true : false]
+    stickyId := GetStickyModeKey(brush)
+    editUnavailable := !GlobalTileSelected && stickyId = ""
+    deleteUnavailable := stickyId = ""
+    return [addUnavailable, editUnavailable, deleteUnavailable, SpreadStickyColorEnabled ? true : false]
 }
 
 ; Redraws the visible command strips after a state change.
@@ -4983,7 +4762,7 @@ BigStickyMouseDown(hwnd, lParam)
     if (isPad)
         clickedColor := GetBigStickyColorAtPoint(key, pressX, &pressedOnDot)
     else {
-        clickedColor := key = StickyGlobalTileKey ? GlobalColor
+        clickedColor := key = StickyGlobalTileKey ? GetStickyPaletteDotColor(key)
             : (StickyColors.Has(key) ? StickyColors[key] : "")
         pressedOnDot := false
     }
@@ -5032,7 +4811,6 @@ BigStickyMouseDown(hwnd, lParam)
     BigStickyGestureKey := key
     BigStickyGesturePendingSelect := false
     BigStickyGestureMoved := false
-    BigStickyGestureColor := clickedColor
     BigStickyGestureOnPad := isPad
 	BigShiftActive := false
     BigStickyGestureStartX := pressX, BigStickyGestureStartY := pressY
@@ -5048,6 +4826,9 @@ BigStickyMouseDown(hwnd, lParam)
             onDot := true
         }
     }
+    if (onDot)
+        clickedColor := GetStickyPaletteDotColor(key)
+    BigStickyGestureColor := clickedColor
     ; The Global square counts as inactive until it has been selected, exactly like an
     ; inactive sticky : a drag then selects it (color included) instead of only
     ; changing water/opacity.
@@ -5061,10 +4842,13 @@ BigStickyMouseDown(hwnd, lParam)
             SetTimer HideXYColorSquare, 0
             SetTimer TrackBigStickyGesture, 15
         } else {
+            ; The label selects its associated color; the dot keeps priority when it overlaps.
             BigStickyGesturePendingSelect := "select"
         }
     } else if (isPad && !onDot) {
         BigStickyGesturePendingSelect := "color"
+    } else if (!isPad && !onDot) {
+        BigStickyGesturePendingSelect := "select"
     } else {
         SetTimer HideXYColorSquare, 0
         SetTimer TrackBigStickyGesture, 15
@@ -5191,7 +4975,7 @@ BigStickyMouseUp()
 
     if (action = "delete") {
         if (key != "__sticky_global_color__")
-            DeleteStickyPreset(key)
+            DeleteStickyPadLocal(key)             ; local only: the brush stays in Favorites > Sticky (see CleanStickyFavorites)
         return 0
     }
     if (action = "edit") {
@@ -5211,10 +4995,10 @@ BigStickyMouseUp()
         if (clickedOnPad) {
             SelectStickyPaletteColor(key, clickedColor, GetNavWindowHwnd())
         } else if (key = "__sticky_global_color__") {
-            SelectGlobalSticky()
+            SelectGlobalSticky(clickedColor)
         } else {
             targetHwnd := GetNavWindowHwnd()
-            SetTimer (*) => RecallStickyBrush(key, targetHwnd), -1
+            SetTimer (*) => RecallStickyBrush(key, targetHwnd, false, clickedColor), -1
         }
         return 0
     }
@@ -5241,7 +5025,7 @@ TrackBigStickyGesture()
     global BigStickyGestureStartX, BigStickyGestureStartY, BigStickyPositions
     global BigStickyWindows, BigStickyX, BigStickyY, StickyBrushValues, StickyGlobalTileKey
     global GlobalWater, GlobalOpacity, GlobalColor, BigStickyDots, StickyColors
-    global StickyPaletteResults
+    global StickyPaletteResults, StickyInfluenceColors
 	global BigShiftActive, BigShiftAxis, BigShiftStartMX, BigShiftStartMY
     global BigShiftStartPctX, BigShiftStartPctY, BigShiftStartWater, BigShiftStartOpacity
     global DotDiameter, DotOuterWidth
@@ -5306,7 +5090,11 @@ TrackBigStickyGesture()
         water := 0
     if (key = StickyGlobalTileKey) {
         GlobalWater := water, GlobalOpacity := opacity
-        entry := {key: key, color: GlobalColor, water: water, opacity: opacity}
+        entry := {key: key, color: GlobalColor
+            , newColor: StickyPaletteResults.Has(key) ? StickyPaletteResults[key] : ""
+            , influenceColor: StickyInfluenceColors.Has(key) ? StickyInfluenceColors[key] : ""
+            , paletteLayout: true, dotColor: GetStickyPaletteDotColor(key)
+            , water: water, opacity: opacity}
     } else {
         values := StickyBrushValues[key]
         values.water := water, values.opacity := opacity
@@ -5318,7 +5106,7 @@ TrackBigStickyGesture()
     bigDot := BigStickyDots[key]
     UpdateBigStickyDot(bigDot, entry)
     RaiseBigStickyDragGuard()
-    bannerColor := key = StickyGlobalTileKey ? GlobalColor : GetStickyPaletteDotColor(key)
+    bannerColor := GetStickyPaletteDotColor(key)
     ShowXYColorSquare(opacity, "waterOpacityPad", bannerColor)
     ; shown right under the dot, roughly centered on it
     ToolTip((noWaterTile ? "" : "Water " . water . "  /  ") . "Opacity " . opacity
@@ -5360,15 +5148,17 @@ FinishBigStickyGesture(key)
 ; Returns the saved origin and current color used by influence calculations.
 GetBigInfluenceEnds(key, &origin, &current)
 {
-    global StickyGlobalTileKey, GlobalColorBase, GlobalColor
+    global StickyGlobalTileKey, GlobalColor
     global ActiveStickyKey, StickyColors, StickyPaletteResults, StickyInfluenceColors
 
     origin := "", current := ""
     if (key = StickyGlobalTileKey) {
-        if (GlobalColorBase = "")
+        if (!StickyPaletteResults.Has(key))
             return false
-        origin := NormalizeStickyHexColor(GlobalColorBase)
-        current := NormalizeStickyHexColor(GlobalColor)
+        origin := NormalizeStickyHexColor(GlobalColor)
+        current := NormalizeStickyHexColor(StickyPaletteResults[key])
+        if (current = origin && !StickyInfluenceColors.Has(key))
+            return false
     } else {
         if (key != ActiveStickyKey || !StickyColors.Has(key) || !StickyPaletteResults.Has(key))
             return false
@@ -5377,7 +5167,7 @@ GetBigInfluenceEnds(key, &origin, &current)
         if (current = origin && !StickyInfluenceColors.Has(key))
             return false
     }
-    return (origin != current) || (key != StickyGlobalTileKey && StickyInfluenceColors.Has(key))
+    return (origin != current) || StickyInfluenceColors.Has(key)
 }
 
 GetStickyPaletteColorAt(key, x, &isInfluence := false)
@@ -5387,9 +5177,18 @@ GetStickyPaletteColorAt(key, x, &isInfluence := false)
 
     isInfluence := false
     if (key = StickyGlobalTileKey) {
-        if (GlobalColorBase != "" && x < 50)
-            return NormalizeStickyHexColor(GlobalColorBase)
-        return NormalizeStickyHexColor(GlobalColor)
+        origin := NormalizeStickyHexColor(GlobalColor)
+        if (!StickyPaletteResults.Has(key))
+            return origin
+        result := NormalizeStickyHexColor(StickyPaletteResults[key])
+        if (!StickyInfluenceColors.Has(key))
+            return x < 42.5 ? origin : result
+        if (x < 42.5)
+            return origin
+        if (x < 85)
+            return result
+        isInfluence := true
+        return NormalizeStickyHexColor(StickyInfluenceColors[key])
     }
     if (!StickyColors.Has(key))
         return ""
@@ -5412,8 +5211,18 @@ GetStickyPaletteDotColor(key)
     global StickyGlobalTileKey, GlobalColor, StickyColors
     global StickyPaletteResults, StickyPaletteDotColors
 
-    if (key = StickyGlobalTileKey)
-        return NormalizeStickyHexColor(GlobalColor)
+    if (key = StickyGlobalTileKey) {
+        if (StickyPaletteDotColors.Has(key)) {
+            remembered := NormalizeStickyHexColor(StickyPaletteDotColors[key])
+            if (IsStickyPaletteDotColor(key, remembered))
+                return remembered
+            StickyPaletteDotColors.Delete(key)
+        }
+        color := StickyPaletteResults.Has(key)
+            ? NormalizeStickyHexColor(StickyPaletteResults[key]) : NormalizeStickyHexColor(GlobalColor)
+        StickyPaletteDotColors[key] := color
+        return color
+    }
     if (!StickyColors.Has(key))
         return ""
     if (StickyPaletteDotColors.Has(key)) {
@@ -5432,11 +5241,22 @@ GetStickyPaletteDotColor(key)
 
 IsStickyPaletteDotColor(key, color)
 {
-    global StickyColors, StickyPaletteResults, StickyInfluenceColors
+    global StickyGlobalTileKey, GlobalColor, StickyColors, StickyPaletteResults, StickyInfluenceColors
 
-    if (!StickyColors.Has(key) || color = "")
+    if (color = "")
         return false
     color := NormalizeStickyHexColor(color)
+    if (key = StickyGlobalTileKey) {
+        if (color = NormalizeStickyHexColor(GlobalColor))
+            return true
+        if (StickyPaletteResults.Has(key)
+            && color = NormalizeStickyHexColor(StickyPaletteResults[key]))
+            return true
+        return StickyInfluenceColors.Has(key)
+            && color = NormalizeStickyHexColor(StickyInfluenceColors[key])
+    }
+    if (!StickyColors.Has(key))
+        return false
     if (color = NormalizeStickyHexColor(StickyColors[key]))
         return true
     if (StickyPaletteResults.Has(key)
@@ -5448,7 +5268,7 @@ IsStickyPaletteDotColor(key, color)
 
 RememberStickyPaletteDotColor(key, color)
 {
-    global StickyPaletteDotColors, MiniPadSourceKey, MiniPadTintColor
+    global StickyPaletteDotColors, MiniPadSourceKey, MiniPadTintColor, StickyGlobalTileKey
 
     if (!IsStickyPaletteDotColor(key, color))
         return false
@@ -5483,13 +5303,11 @@ SelectStickyPaletteColor(key, color, hwnd := 0)
         return false
     color := StrUpper(color)
     if (key = StickyGlobalTileKey) {
-        GlobalColor := color
+        if !SelectGlobalSticky(color)
+            return false
         GlobalColorBase := ""
         StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
         SaveStickyPresets()
-        if !SelectGlobalSticky()
-            return false
-        UpdateBigStickyColor(key, color)
         MoveDotToPad(true)
         return true
     }
@@ -5527,14 +5345,14 @@ BeginBigStickyInfluence(key, hwnd)
 
     GetBigInfluenceEnds(key, &origin, &current)
     influence := current
-    if (key != StickyGlobalTileKey && StickyInfluenceColors.Has(key))
+    if (StickyInfluenceColors.Has(key))
         influence := NormalizeStickyHexColor(StickyInfluenceColors[key])
     pend := PipettePendingKey
     if (pend != "" && pend != key) {
         ; Alt + click on another pad just before: its color is the influence (it is not applied here;
         ; the pending pipette is dropped as soon as the drag really starts)
         pendColor := PipettePendingColor != "" ? PipettePendingColor
-            : ((pend = StickyGlobalTileKey) ? GlobalColor : (StickyColors.Has(pend) ? StickyColors[pend] : ""))
+            : ((pend = StickyGlobalTileKey) ? GetStickyPaletteDotColor(pend) : (StickyColors.Has(pend) ? StickyColors[pend] : ""))
         if (pendColor != "")
             influence := NormalizeStickyHexColor(pendColor)
     } else if (key = StickyGlobalTileKey && BigInfluenceMemory.Has(key)) {
@@ -5585,8 +5403,7 @@ TrackBigStickyInfluence()
             return                          ; still a tap: nothing changes
         BigInfluenceMoved := true
         BigStickyLastModifiedKey := "", BigStickyLastModifier := "", BigStickyLastModifiedTick := 0
-        if (BigInfluenceKey != StickyGlobalTileKey)
-            StickyInfluenceColors[BigInfluenceKey] := BigInfluenceColor
+        StickyInfluenceColors[BigInfluenceKey] := BigInfluenceColor
         if (PipettePendingKey != "")
             CancelPendingPipette()          ; the drag took over: no pipette of the other pad
     }
@@ -5611,12 +5428,8 @@ ShowBigStickyInfluencePreview(key, mix)
 {
     global StickyGlobalTileKey, GlobalColor, StickyPaletteResults
 
-    if (key = StickyGlobalTileKey)
-        GlobalColor := mix
-    else {
-        StickyPaletteResults[key] := mix
-        RememberStickyPaletteDotColor(key, mix)
-    }
+    StickyPaletteResults[key] := mix
+    RememberStickyPaletteDotColor(key, mix)
     UpdateBigStickyColor(key, mix)
 }
 
@@ -5641,11 +5454,10 @@ FinishBigStickyInfluence()
     }
     BigInfluenceClickColor := ""
     BigInfluenceMemory[key] := {origin: origin, influence: influence, result: mix}
-    if (key != StickyGlobalTileKey) {
-        StickyInfluenceColors[key] := influence
-        StickyPaletteResults[key] := mix
-        SaveStickyPresets()
-    }
+    StickyInfluenceColors[key] := influence
+    StickyPaletteResults[key] := mix
+    RememberStickyPaletteDotColor(key, mix)
+    SaveStickyPresets()
     CommitBigStickyInfluence(key, mix)
 }
 
@@ -5660,8 +5472,11 @@ CommitBigStickyInfluence(key, mix)
     RecallDepth += 1
     try {
         if (key = StickyGlobalTileKey) {
-            if (ApplyGlobalColor(mix))
+            if (ApplyGlobalColor(mix)) {
+                RememberStickyPaletteDotColor(key, mix)
+                InvalidateGlobalColorSample()
                 SaveStickyPresets()
+            }
         } else {
             brush := GetCurrentBrushInfo(GetNavWindowHwnd(), true)
             target := IsObject(brush) ? brush : {name: "the current tool", category: ""}
@@ -5714,7 +5529,7 @@ MixInfluenceColorsLinear(origin, influence, rate)
 GetMiniInfluenceEnds(&origin, &current, &key)
 {
     global MiniPadTintColor, MiniPadSourceKey, StickyColors, StickyGlobalTileKey
-    global StickyPaletteResults, StickyInfluenceColors, GlobalColorBase
+    global StickyPaletteResults, StickyInfluenceColors
 
     origin := "", current := "", key := ""
     if (MiniPadTintColor = "")
@@ -5726,10 +5541,8 @@ GetMiniInfluenceEnds(&origin, &current, &key)
     origin := NormalizeStickyHexColor(left)
     current := NormalizeStickyHexColor(right)
     key := MiniPadSourceKey
-    if (key != StickyGlobalTileKey)
-        return StickyPaletteResults.Has(key)
-            && (origin != current || StickyInfluenceColors.Has(key))
-    return GlobalColorBase != "" && origin != current
+    return StickyPaletteResults.Has(key)
+        && (origin != current || StickyInfluenceColors.Has(key))
 }
 
 IsMiniInfluenceTarget()
@@ -5747,13 +5560,13 @@ BeginMiniInfluence(mouseX, clickColor := "")
 
     GetMiniInfluenceEnds(&origin, &current, &key)
     influence := current
-    if (key != StickyGlobalTileKey && StickyInfluenceColors.Has(key))
+    if (StickyInfluenceColors.Has(key))
         influence := NormalizeStickyHexColor(StickyInfluenceColors[key])
     pend := PipettePendingKey
     if (pend != "" && pend != key) {
         ; Alt + click on a tile just before: its color is the influence (dropped pipette once the drag starts)
         pendColor := PipettePendingColor != "" ? PipettePendingColor
-            : ((pend = StickyGlobalTileKey) ? GlobalColor : (StickyColors.Has(pend) ? StickyColors[pend] : ""))
+            : ((pend = StickyGlobalTileKey) ? GetStickyPaletteDotColor(pend) : (StickyColors.Has(pend) ? StickyColors[pend] : ""))
         if (pendColor != "")
             influence := NormalizeStickyHexColor(pendColor)
     } else if (key = StickyGlobalTileKey && BigInfluenceMemory.Has(key)) {
@@ -5801,8 +5614,7 @@ TrackMiniInfluence()
             return                          ; still a tap: nothing changes
         MiniInfluenceMoved := true
         BigStickyLastModifiedKey := "", BigStickyLastModifier := "", BigStickyLastModifiedTick := 0
-        if (MiniInfluenceKey != StickyGlobalTileKey)
-            StickyInfluenceColors[MiniInfluenceKey] := MiniInfluenceColor
+        StickyInfluenceColors[MiniInfluenceKey] := MiniInfluenceColor
         if (PipettePendingKey != "")
             CancelPendingPipette()          ; the drag took over: no pipette of the other tile
     }
@@ -5814,10 +5626,8 @@ TrackMiniInfluence()
     MiniInfluenceLastRate := rate
     mix := MixInfluenceColors(MiniInfluenceOrigin, MiniInfluenceColor, rate)
     MiniInfluenceMix := mix
-    if (MiniInfluenceKey != StickyGlobalTileKey) {
-        StickyPaletteResults[MiniInfluenceKey] := mix
-        RememberStickyPaletteDotColor(MiniInfluenceKey, mix)
-    }
+    StickyPaletteResults[MiniInfluenceKey] := mix
+    RememberStickyPaletteDotColor(MiniInfluenceKey, mix)
     UpdateMiniPadColor(mix, true)           ; the right half shows the mix; Rebelle is not touched yet
     ToolTip("Influence " . Round(rate * 100) . " %", MiniPadRect.l, MiniPadRect.b + 6)
 }
@@ -5845,11 +5655,10 @@ FinishMiniInfluence()
         return                              ; a tap: nothing happened
     }
     BigInfluenceMemory[key] := {origin: origin, influence: influence, result: mix}
-    if (key != StickyGlobalTileKey) {
-        StickyInfluenceColors[key] := influence
-        StickyPaletteResults[key] := mix
-        SaveStickyPresets()
-    }
+    StickyInfluenceColors[key] := influence
+    StickyPaletteResults[key] := mix
+    RememberStickyPaletteDotColor(key, mix)
+    SaveStickyPresets()
     CommitBigStickyInfluence(key, mix)      ; the mix goes into Rebelle
 }
 
@@ -5881,7 +5690,7 @@ RunBigStickyCommand(action)
         ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
         return
     }
-    HandleStickyAction(action, brush, color)
+    HandleStickyAction(action, brush, color, "Big command strip")
 }
 
 BeginBigStickyMove()
@@ -6052,16 +5861,8 @@ RefreshBigStickyGroup()
 
 RefreshBigStickyGroupCore()
 {
-    global StickyColors, StickyBrushInfo, StickyBrushValues, StickyGlobalTileKey
-    global GlobalColor, GlobalWater, GlobalOpacity
-    global BigStickyWindows, BigStickyHwndKeys, BigStickyLabels, BigStickyDots, BigStickyLabelWindows, BigStickyZDirty
-    global BigStickyCategoryLabelControls, BigStickyOrdinalLabelControls, BigStickyBrushLabelControls
-    global BigStickyLabelGui
-    global BigStickyPositions, BigStickyX, BigStickyY
+    global BigStickyX, BigStickyY
     global BigStickyAnchorMon, BigStickySavedRelX, BigStickySavedRelY
-    global BigStickyLayout
-    global StickyPaletteResults, StickyInfluenceColors
-	global ActiveStickyKey, BigStickyOrdinalStyle
 
     centerOnFirstShow := false
     refHwnd := GetNavWindowHwnd()
@@ -6100,6 +5901,21 @@ RefreshBigStickyGroupCore()
         BigStickyY := Max(mon.t, Min(BigStickyY, mon.b - UiBigBlockH()))
     }
 
+    entriesData := BuildBigStickyEntries()
+    layoutData := CalculateBigStickyLayout(entriesData, mon, centerOnFirstShow)
+    EnsureBigStickyLabelGui()
+    RemoveObsoleteBigStickyWindows(entriesData.entries)
+    UpdateBigStickyLabels(layoutData)
+    UpdateBigStickyTiles(entriesData.entries, layoutData)
+    FinishBigStickyGroup(layoutData.groupW, layoutData.groupH)
+}
+
+BuildBigStickyEntries()
+{
+    global StickyColors, StickyBrushInfo, StickyBrushValues, StickyGlobalTileKey
+    global GlobalColor, GlobalWater, GlobalOpacity
+    global StickyPaletteResults, StickyInfluenceColors
+
     entries := [{key: StickyGlobalTileKey, color: GlobalColor, category: "Global"
         , name: "Global color", label: "", brushKey: "", water: GlobalWater
         , opacity: GlobalOpacity, isGlobal: true, brushName: ""}]
@@ -6119,18 +5935,17 @@ RefreshBigStickyGroupCore()
             , brushName: ordinal = 1 ? (info.fullName != "" ? info.fullName : info.name) : ""})
     }
 
-    ; entry.color = saved color (left half), entry.newColor = color being edited (right half, "" if none)
     for entry in entries {
         entry.newColor := ""
         entry.influenceColor := ""
         entry.paletteLayout := false
         entry.dotColor := entry.color
         if (entry.key = StickyGlobalTileKey) {
-            if (GlobalColorBase != "") {
-                entry.newColor := entry.color
-                entry.color := GlobalColorBase
-            }
-            entry.dotColor := GlobalColor
+            if (StickyPaletteResults.Has(entry.key))
+                entry.newColor := StickyPaletteResults[entry.key]
+            entry.influenceColor := StickyInfluenceColors.Has(entry.key) ? StickyInfluenceColors[entry.key] : ""
+            entry.paletteLayout := true
+            entry.dotColor := GetStickyPaletteDotColor(entry.key)
         } else {
             entry.newColor := StickyPaletteResults.Has(entry.key) ? StickyPaletteResults[entry.key] : ""
             entry.influenceColor := StickyInfluenceColors.Has(entry.key) ? StickyInfluenceColors[entry.key] : ""
@@ -6139,7 +5954,6 @@ RefreshBigStickyGroupCore()
         }
     }
 
-    ; Sanitize only the temporary render entries; stored and global colors stay untouched.
     for entry in entries {
         entry.color := NormalizeStickyHexColor(entry.color)
         if (entry.newColor != "") {
@@ -6159,8 +5973,6 @@ RefreshBigStickyGroupCore()
             groups[entry.category] := []
         groups[entry.category].Push(entry)
     }
-    ; Group the squares of the same brush together (like Mini mode), keeping creation order
-    ; inside each brush so the numbering 1, 2, 3... stays the same.
     for category, items in groups {
         brushGroups := Map(), brushOrder := []
         for entry in items {
@@ -6176,15 +5988,14 @@ RefreshBigStickyGroupCore()
                 ordered.Push(entry)
         groups[category] := ordered
     }
+
     categories := []
     if (groups.Has("Global"))
         categories.Push("Global")
-
     for category in ["Oil", "ExpressOil", "Watercolor", "Ink", "Pencil", "Pastel", "Marker", "Airbrush"] {
         if (groups.Has(category))
             categories.Push(category)
     }
-
     for category, items in groups {
         if (category != "Global"
             && category != "Oil" && category != "ExpressOil" && category != "Watercolor"
@@ -6192,14 +6003,20 @@ RefreshBigStickyGroupCore()
             && category != "Marker" && category != "Airbrush")
             categories.Push(category)
     }
+    return {entries: entries, groups: groups, categories: categories}
+}
+
+CalculateBigStickyLayout(entriesData, mon, centerOnFirstShow)
+{
+    global BigStickyLayout, BigStickyX, BigStickyY, StickyGlobalTileKey
 
     tileSize := UiPadSize(), tileGap := UiBigGap(), labelH := UiBigLabelH(), nameH := UiBigNameH()
     layout := BigStickyLayout
     workW := mon.r - mon.l, workH := mon.b - mon.t
     if (layout = "Auto") {
-        hCandidate := BuildBigStickyPositions(groups, categories, "Horizontal", BigStickyX, BigStickyY
+        hCandidate := BuildBigStickyPositions(entriesData.groups, entriesData.categories, "Horizontal", BigStickyX, BigStickyY
             , mon, tileSize, tileGap, labelH, nameH)
-        vCandidate := BuildBigStickyPositions(groups, categories, "Vertical", BigStickyX, BigStickyY
+        vCandidate := BuildBigStickyPositions(entriesData.groups, entriesData.categories, "Vertical", BigStickyX, BigStickyY
             , mon, tileSize, tileGap, labelH, nameH)
         hFits := hCandidate.width <= workW && hCandidate.height <= workH
         vFits := vCandidate.width <= workW && vCandidate.height <= workH
@@ -6210,7 +6027,7 @@ RefreshBigStickyGroupCore()
         else
             layout := (workW >= workH) ? "Horizontal" : "Vertical"
     }
-    layoutData := BuildBigStickyPositions(groups, categories, layout, BigStickyX, BigStickyY
+    layoutData := BuildBigStickyPositions(entriesData.groups, entriesData.categories, layout, BigStickyX, BigStickyY
         , mon, tileSize, tileGap, labelH, nameH)
     if (layout = "Horizontal") {
         while (layoutData.height > workH && BigStickyX > mon.l) {
@@ -6218,7 +6035,7 @@ RefreshBigStickyGroupCore()
             if (nextX = BigStickyX)
                 break
             BigStickyX := nextX
-            layoutData := BuildBigStickyPositions(groups, categories, layout, BigStickyX, BigStickyY
+            layoutData := BuildBigStickyPositions(entriesData.groups, entriesData.categories, layout, BigStickyX, BigStickyY
                 , mon, tileSize, tileGap, labelH, nameH)
         }
     } else {
@@ -6227,16 +6044,13 @@ RefreshBigStickyGroupCore()
             if (nextY = BigStickyY)
                 break
             BigStickyY := nextY
-            layoutData := BuildBigStickyPositions(groups, categories, layout, BigStickyX, BigStickyY
+            layoutData := BuildBigStickyPositions(entriesData.groups, entriesData.categories, layout, BigStickyX, BigStickyY
                 , mon, tileSize, tileGap, labelH, nameH)
         }
     }
-    tilePositions := layoutData.tiles
-    labelPositions := layoutData.labels
-    groupW := layoutData.width, groupH := layoutData.height
-    globalPos := tilePositions[StickyGlobalTileKey]
-    groupW := Max(groupW, globalPos.x + tileSize)
-    groupH := Max(groupH, globalPos.y + UiPadSize() + 1)
+    globalPos := layoutData.tiles[StickyGlobalTileKey]
+    groupW := Max(layoutData.width, globalPos.x + tileSize)
+    groupH := Max(layoutData.height, globalPos.y + UiPadSize() + 1)
     if (centerOnFirstShow) {
         BigStickyX := mon.l + Max(0, (workW - groupW) // 2)
         BigStickyY := mon.t + Max(0, (workH - groupH) // 2)
@@ -6247,14 +6061,28 @@ RefreshBigStickyGroupCore()
             BigStickyX := Max(mon.l, Min(BigStickyX, mon.r - UiBigBlockW()))
         BigStickyY := groupH <= workH ? Max(mon.t, Min(BigStickyY, mon.b - groupH)) : mon.t
     }
+    layoutData.tileSize := tileSize
+    layoutData.nameH := nameH
+    layoutData.groupW := groupW
+    layoutData.groupH := groupH
+    return layoutData
+}
 
-    if !IsObject(BigStickyLabelGui) {
-        BigStickyLabelGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
-        BigStickyLabelGui.MarginX := 0, BigStickyLabelGui.MarginY := 0
-        BigStickyLabelGui.BackColor := "FF00FF"
-        BigStickyLabelGui.SetFont(Format("s{} Bold", UiFont(9)), "Segoe UI")
-        WinSetTransColor("FF00FF", BigStickyLabelGui.Hwnd)
-    }
+EnsureBigStickyLabelGui()
+{
+    global BigStickyLabelGui
+    if IsObject(BigStickyLabelGui)
+        return
+    BigStickyLabelGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
+    BigStickyLabelGui.MarginX := 0, BigStickyLabelGui.MarginY := 0
+    BigStickyLabelGui.BackColor := "FF00FF"
+    BigStickyLabelGui.SetFont(Format("s{} Bold", UiFont(9)), "Segoe UI")
+    WinSetTransColor("FF00FF", BigStickyLabelGui.Hwnd)
+}
+
+RemoveObsoleteBigStickyWindows(entries)
+{
+    global BigStickyWindows, BigStickyHwndKeys, BigStickyDots, BigStickyPositions
 
     wantedKeys := Map()
     for entry in entries
@@ -6282,15 +6110,17 @@ RefreshBigStickyGroupCore()
         if BigStickyPositions.Has(key)
             BigStickyPositions.Delete(key)
     }
+}
 
-    ; Category bars and brush names: one capsule window per label (LabelWindow.ahk), placed UNDER the pads
-    ; (RaiseBigStickyLabelWindows) so that the shadow of a pad falls on the label glued to it.
+UpdateBigStickyLabels(layoutData)
+{
+    global BigStickyX, BigStickyY, BigStickyLabelWindows, BigStickyLabels
+
     activeLabels := Map()
-    for position in labelPositions {
+    for position in layoutData.labels {
         id := "cat|" . position.text
         activeLabels[id] := true
         lbl := GetBigStickyLabelWindow(id)
-        ; a logo file for this category replaces the bar; without one, the bar with the initial stays
         logoFile := GetCategoryLogoFile(position.text)
         if (logoFile = "" || !ShowLogoWindow(lbl, BigStickyX + position.x, BigStickyY + position.y
             , position.w, position.h, logoFile))
@@ -6302,7 +6132,8 @@ RefreshBigStickyGroupCore()
         id := "name|" . position.key
         activeLabels[id] := true
         lbl := GetBigStickyLabelWindow(id)
-        ShowLabelWindow(lbl, BigStickyX + position.x, BigStickyY + position.y, tileSize, nameH, position.text)
+        ShowLabelWindow(lbl, BigStickyX + position.x, BigStickyY + position.y
+            , layoutData.tileSize, layoutData.nameH, position.text)
         BigStickyLabels[lbl.Hwnd] := position.key
     }
     unusedLabels := []
@@ -6317,13 +6148,20 @@ RefreshBigStickyGroupCore()
         DestroyLabelWindow(lbl)
         BigStickyLabelWindows.Delete(id)
     }
+}
+
+UpdateBigStickyTiles(entries, layoutData)
+{
+    global BigStickyWindows, BigStickyHwndKeys, BigStickyDots, BigStickyPositions
+    global BigStickyOrdinalLabelControls, BigStickyLabels, BigStickyLabelGui
+    global BigStickyX, BigStickyY, ActiveStickyKey, BigStickyZDirty
 
     activeOrdinals := Map()
     for entry in entries {
-        pos := tilePositions[entry.key]
+        pos := layoutData.tiles[entry.key]
         if !BigStickyWindows.Has(entry.key) {
             surface := CreateBigStickySurface(entry.key, entry.color, BigStickyX + pos.x
-                , BigStickyY + pos.y, tileSize)
+                , BigStickyY + pos.y, layoutData.tileSize)
             BigStickyWindows[entry.key] := surface
             BigStickyHwndKeys[surface.hwnd] := entry.key
         } else {
@@ -6341,7 +6179,7 @@ RefreshBigStickyGroupCore()
         surface.gui.Show("NoActivate")
 
         if !BigStickyDots.Has(entry.key)
-            BigStickyDots[entry.key] := CreateBigStickyDot(entry, surface.x, surface.y, tileSize)
+            BigStickyDots[entry.key] := CreateBigStickyDot(entry, surface.x, surface.y, layoutData.tileSize)
         dot := BigStickyDots[entry.key]
         dot.x := surface.x, dot.y := surface.y
         UpdateBigStickyDot(dot, entry)
@@ -6359,7 +6197,7 @@ RefreshBigStickyGroupCore()
             ctrl.Move(pos.x + UiS(4), pos.y + UiS(3), UiS(22), UiS(18))
             ctrl.Opt("-Hidden")
             BigStickyLabels[ctrl.Hwnd] := entry.key
-			SetBigStickyOrdinalStyle(entry.key, ctrl, entry.key = ActiveStickyKey)
+            SetBigStickyOrdinalStyle(entry.key, ctrl, entry.key = ActiveStickyKey)
         }
     }
     for key, ctrl in BigStickyOrdinalLabelControls {
@@ -6369,11 +6207,17 @@ RefreshBigStickyGroupCore()
                 BigStickyLabels.Delete(ctrl.Hwnd)
         }
     }
-    if (BigStickyZDirty) {                ; only when a label appeared or the group was shown again:
-        BigStickyZDirty := false          ; labels first, then the pads over them (their shadow falls on the labels)
+    if (BigStickyZDirty) {
+        BigStickyZDirty := false
         RaiseBigStickyLabelWindows()
         RaiseBigStickyPadWindows()
     }
+}
+
+FinishBigStickyGroup(groupW, groupH)
+{
+    global BigStickyLabelGui, BigStickyX, BigStickyY
+
     ShowBigStickyCommand()
     RaiseBigStickyDots()
     if IsObject(BigStickyLabelGui) {
@@ -6382,7 +6226,7 @@ RefreshBigStickyGroupCore()
         else
             BigStickyLabelGui.Show(Format("NoActivate x{} y{} w{} h{}", BigStickyX, BigStickyY, groupW, groupH))
     }
-	RaiseBigStickyLabelGui()
+    RaiseBigStickyLabelGui()
     RaiseBigStickyDots()
 }
 
@@ -6505,14 +6349,8 @@ HideBigStickyGroup()
 
 RefreshStickyTileRow()
 {
-    global StickyDisplayMode, MiniStickyLayout
-    global StickyColors, StickyBrushInfo, StickyBrushValues
-    global StickyTileGui, StickyTileControls, StickyLabelControls, StickyTileSignature
-    global CategoryLogoHeight, CategoryLogoTopPercentMini, CategoryLogoWidthMini, CategoryLogoGapMini
-    global StickyNameBackgroundGuis
+    global StickyDisplayMode
     global StickyTileX, StickyTileY, StickyTileAnchorMon, StickyTileSavedRelX, StickyTileSavedRelY
-    global StickyGlobalTileKey, GlobalColor
-    global StickyTilePositions, StickyUnderlineTop, StickyUnderlineBottom, StickyUnderlineShownKey
 
     ; Every change of the selected Sticky / Global / brush ends here: refresh the strip buttons' state
     ; (nothing is redrawn unless a button actually changed).
@@ -6526,29 +6364,9 @@ RefreshStickyTileRow()
     }
     HideBigStickyGroup()
 
-    entries := []
-    entries.Push({key: StickyGlobalTileKey, color: GlobalColor, category: "Global"})
-    signature := "global:" . GlobalColor . "|"
-    presetOrdinals := Map()
-    for key, color in StickyColors {
-        if (!StickyBrushInfo.Has(key) || !StickyBrushValues.Has(key))
-            continue
-        info := StickyBrushInfo[key]
-        category := GetStickyPickerCategoryLabel(info.category)
-        brushKey := info.HasOwnProp("brushKey") ? info.brushKey : key
-        ordinal := presetOrdinals.Has(brushKey) ? presetOrdinals[brushKey] + 1 : 1
-        presetOrdinals[brushKey] := ordinal
-        brushName := ordinal = 1 ? (info.name != "" ? info.name : (info.HasOwnProp("fullName") ? info.fullName : "")) : ""
-        entries.Push({
-            key: key,
-            color: color,
-            category: category,
-            brushKey: brushKey,
-            label: String(ordinal),
-            brushName: brushName
-        })
-        signature .= StrLen(key) . ":" . key . ":" . brushKey . ":" . color . ":" . category . ":" . brushName . "|"
-    }
+    entryData := BuildMiniStickyEntries()
+    entries := entryData.entries
+    signature := entryData.signature
 
     if (entries.Length = 0) {
         DestroyStickyTileGui()
@@ -6590,6 +6408,38 @@ RefreshStickyTileRow()
         StickyTileX := mon.l + relativeX
         StickyTileY := mon.t + relativeY
     }
+
+    layoutData := CalculateMiniStickyLayout(entries, signature, mon, centerOnFirstShow)
+    RenderMiniStickyPalette(entries, layoutData)
+}
+
+BuildMiniStickyEntries()
+{
+    global StickyColors, StickyBrushInfo, StickyBrushValues, StickyGlobalTileKey, GlobalColor
+
+    entries := [{key: StickyGlobalTileKey, color: GlobalColor, category: "Global"}]
+    signature := "global:" . GlobalColor . "|"
+    presetOrdinals := Map()
+    for key, color in StickyColors {
+        if (!StickyBrushInfo.Has(key) || !StickyBrushValues.Has(key))
+            continue
+        info := StickyBrushInfo[key]
+        category := GetStickyPickerCategoryLabel(info.category)
+        brushKey := info.HasOwnProp("brushKey") ? info.brushKey : key
+        ordinal := presetOrdinals.Has(brushKey) ? presetOrdinals[brushKey] + 1 : 1
+        presetOrdinals[brushKey] := ordinal
+        brushName := ordinal = 1 ? (info.name != "" ? info.name : (info.HasOwnProp("fullName") ? info.fullName : "")) : ""
+        entries.Push({key: key, color: color, category: category, brushKey: brushKey
+            , label: String(ordinal), brushName: brushName})
+        signature .= StrLen(key) . ":" . key . ":" . brushKey . ":" . color . ":" . category . ":" . brushName . "|"
+    }
+    return {entries: entries, signature: signature}
+}
+
+CalculateMiniStickyLayout(entries, signature, mon, centerOnFirstShow)
+{
+    global MiniStickyLayout, StickyTileX, StickyTileY
+    global CategoryLogoHeight, CategoryLogoWidthMini, CategoryLogoGapMini
 
     ui := UiMini()
     tileSize := ui.tile
@@ -6863,6 +6713,29 @@ RefreshStickyTileRow()
             StickyTileY := mon.t
         StickyTileX := Max(mon.l, Min(StickyTileX, mon.r - paletteW))
     }
+
+    return {signature: signature, ui: ui, tileSize: tileSize
+        , tilePositions: tilePositions, labelPositions: labelPositions, namePositions: namePositions
+        , paletteW: paletteW, paletteH: paletteH, nameH: nameH, padShiftX: padShiftX}
+}
+
+RenderMiniStickyPalette(entries, layoutData)
+{
+    global StickyTileGui, StickyTileControls, StickyLabelControls, StickyTileSignature
+    global CategoryLogoTopPercentMini, StickyNameBackgroundGuis
+    global StickyTileX, StickyTileY, StickyTilePositions
+    global StickyUnderlineTop, StickyUnderlineBottom, StickyUnderlineShownKey
+
+    ui := layoutData.ui
+    tileSize := layoutData.tileSize
+    tilePositions := layoutData.tilePositions
+    labelPositions := layoutData.labelPositions
+    namePositions := layoutData.namePositions
+    paletteW := layoutData.paletteW
+    paletteH := layoutData.paletteH
+    nameH := layoutData.nameH
+    signature := layoutData.signature
+    padShiftX := layoutData.padShiftX
 
     if (!IsObject(StickyTileGui) || signature != StickyTileSignature) {
         if (IsObject(StickyTileGui)) {
@@ -7334,6 +7207,8 @@ ExitStickyAfterBrushCategoryClick()
     if (!SpreadStickyColorEnabled && ReturnGlobalColor != "") {
         brush := IsObject(CachedBrushInfo) ? CachedBrushInfo : {name: "selected brush"}
         ApplyReturnGlobalColor(brush, ReturnGlobalColor)
+    } else if (SpreadStickyColorEnabled && RegExMatch(SpreadExitColor, "i)^[0-9a-f]{6}$")) {
+        SetGlobalSpreadColor(SpreadExitColor)
     }
 
     ActiveStickyKey := ""
@@ -7790,7 +7665,7 @@ SetMiniPadSource(key)
         || (StickyColors.Has(key) && StickyBrushValues.Has(key)))
         ? key : StickyGlobalTileKey
     MiniPadTintColor := MiniPadSourceKey = StickyGlobalTileKey
-        ? GlobalColor : GetStickyPaletteDotColor(MiniPadSourceKey)
+        ? GetStickyPaletteDotColor(StickyGlobalTileKey) : GetStickyPaletteDotColor(MiniPadSourceKey)
     LastDotSyncKey := ""
     MiniPadLastDotColor := ""
     MiniPadLastDotAppliedColor := ""
@@ -7817,11 +7692,11 @@ SetMiniPadAnodyneMode(enabled)
 GetMiniPadValues(&color, &water, &opacity)
 {
     global MiniPadSourceKey, MiniPadTintColor, MiniPadAnodyneMode, MiniPadAnodyneWater, MiniPadAnodyneOpacity
-    global StickyGlobalTileKey, GlobalColor, GlobalWater, GlobalOpacity
+    global StickyGlobalTileKey, GlobalWater, GlobalOpacity
     global StickyColors, StickyBrushValues
 
     if (MiniPadAnodyneMode) {
-        color := MiniPadTintColor != "" ? MiniPadTintColor : GlobalColor
+        color := MiniPadTintColor != "" ? MiniPadTintColor : GetStickyPaletteDotColor(StickyGlobalTileKey)
         water := MiniPadAnodyneWater
         opacity := MiniPadAnodyneOpacity
         return
@@ -7834,7 +7709,7 @@ GetMiniPadValues(&color, &water, &opacity)
         opacity := StickyBrushValues[MiniPadSourceKey].opacity
     } else {
         MiniPadSourceKey := StickyGlobalTileKey
-        color := GlobalColor
+        color := GetStickyPaletteDotColor(StickyGlobalTileKey)
         water := GlobalWater
         opacity := GlobalOpacity
     }
@@ -7872,7 +7747,7 @@ CommitMiniPadValues(water, opacity)
 
 ApplyMiniAnodyneColor(color)
 {
-    global GlobalColor, GlobalColorBase, MiniPadTintColor
+    global GlobalColorBase, MiniPadTintColor, GlobalTileSelected
 
     if (!RegExMatch(color, "i)^[0-9a-f]{6}$"))
         return false
@@ -7890,11 +7765,10 @@ ApplyMiniAnodyneColor(color)
     if (!ApplyStickyColor(brush, color))
         return false
 
-    GlobalColor := color
+    if (GlobalTileSelected)
+        SetGlobalPaletteResult(color, true, true)
     GlobalColorBase := ""
-    MiniPadTintColor := color
-    InvalidateMiniGlobalColorSample()
-    SaveStickyPresets()
+    InvalidateGlobalColorSample()
     RefreshStickyTileRow()
     UpdateMiniPadColor(color, true)
     RefreshStickySync()
@@ -7903,8 +7777,7 @@ ApplyMiniAnodyneColor(color)
 
 UpdateBigStickyColorFromHex(color, commit := false)
 {
-    global StickyDisplayMode, CachedBrushInfo, StickyColors, GlobalColor
-    global StickyGlobalTileKey
+    global StickyDisplayMode, CachedBrushInfo, StickyColors, StickyGlobalTileKey, GlobalTileSelected
 
     if (StickyDisplayMode != "Big" || !RegExMatch(color, "i)^[0-9a-f]{6}$")
         || !IsObject(CachedBrushInfo) || BigInfluenceKey != "")     ; not during an influence drag
@@ -7917,28 +7790,50 @@ UpdateBigStickyColorFromHex(color, commit := false)
         return
     }
 
-    if (GlobalColor != color) {
-        GlobalColor := color
-        UpdateBigStickyColor(StickyGlobalTileKey, color)
-        if commit
-            SaveStickyPresets()
-    }
+    ; Option 2: an anodyne brush only feeds Global while the Global tile is selected
+    if (GlobalTileSelected)
+        SetGlobalPaletteResult(color, commit, true)
 }
 
 SetStickyPaletteResult(key, color, commit := false, replaceInfluence := false)
 {
-    global StickyColors, StickyPaletteResults, StickyInfluenceColors
+    global StickyGlobalTileKey, StickyColors
+
+    if (key = StickyGlobalTileKey)
+        return SetGlobalPaletteResult(color, commit, replaceInfluence)
+    if (!StickyColors.Has(key))
+        return false
+    return SetPaletteResultCore(key, color, StickyColors[key], commit, replaceInfluence)
+}
+
+SetGlobalPaletteResult(color, commit := false, replaceInfluence := true)
+{
+    global StickyGlobalTileKey, GlobalColor
+    global BigInfluenceMemory
+
+    if (!RegExMatch(color, "i)^[0-9a-f]{6}$"))
+        return false
+    key := StickyGlobalTileKey
+    if (BigInfluenceMemory.Has(key))
+        BigInfluenceMemory.Delete(key)
+    return SetPaletteResultCore(key, color, GlobalColor, commit, replaceInfluence)
+}
+
+; Applies the same origin/result/influence transitions to Global and Sticky palettes.
+SetPaletteResultCore(key, color, originColor, commit, replaceInfluence)
+{
+    global StickyPaletteResults, StickyInfluenceColors
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor
 
-    if (!StickyColors.Has(key) || !RegExMatch(color, "i)^[0-9a-f]{6}$"))
+    if (!RegExMatch(color, "i)^[0-9a-f]{6}$"))
         return false
     color := StrUpper(color)
+    originColor := NormalizeStickyHexColor(originColor)
     if (StickyPaletteSelectionKey = key)
         StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
 
-    ; A manual color-panel choice replaces the old influence at full strength.
     if (replaceInfluence && StickyInfluenceColors.Has(key)) {
-        if (color = StickyColors[key]) {
+        if (color = originColor) {
             if (StickyPaletteResults.Has(key))
                 StickyPaletteResults.Delete(key)
             StickyInfluenceColors.Delete(key)
@@ -7946,7 +7841,7 @@ SetStickyPaletteResult(key, color, commit := false, replaceInfluence := false)
             StickyPaletteResults[key] := color
             StickyInfluenceColors[key] := color
         }
-    } else if (color = StickyColors[key] && !StickyInfluenceColors.Has(key)) {
+    } else if (color = originColor && !StickyInfluenceColors.Has(key)) {
         if (StickyPaletteResults.Has(key))
             StickyPaletteResults.Delete(key)
     } else {
@@ -7959,33 +7854,39 @@ SetStickyPaletteResult(key, color, commit := false, replaceInfluence := false)
     return true
 }
 
-InvalidateMiniGlobalColorSample()
+SetGlobalSpreadColor(color)
 {
-    global MiniColorSampleKey
-    MiniColorSampleKey := ""
+    if (!RegExMatch(color, "i)^[0-9a-f]{6}$"))
+        return false
+    return SetGlobalPaletteResult(color, true, true)
 }
 
-MirrorMiniGlobalColorFromLive(brushKey, hex)
+InvalidateGlobalColorSample()
 {
-    global MiniGlobalColorSampleCold, MiniColorSampleKey, MiniColorSampleHex, GlobalColor
+    global GlobalColorSampleKey
+    GlobalColorSampleKey := ""
+}
+
+MirrorGlobalColorFromLive(brushKey, hex)
+{
+    global GlobalColorSampleCold, GlobalColorSampleKey, GlobalColorSampleHex, GlobalTileSelected
 
     if (!RegExMatch(hex, "i)^[0-9a-f]{6}$"))
         return false
     hex := StrUpper(hex)
     changed := false
-    if (MiniGlobalColorSampleCold) {
-        MiniGlobalColorSampleCold := false
-        if (GlobalColor != hex) {
-            GlobalColor := hex
-            changed := true
-        }
-    } else if (MiniColorSampleKey != "" && MiniColorSampleKey = brushKey
-        && hex != MiniColorSampleHex && GlobalColor != hex) {
-        GlobalColor := hex
-        changed := true
+    if (GlobalColorSampleCold) {
+        GlobalColorSampleCold := false
+    } else if (GlobalColorSampleKey != "" && GlobalColorSampleKey = brushKey
+        && hex != GlobalColorSampleHex) {
+        ; Option 2: an anodyne brush only feeds Global while the Global tile is selected
+        if (GlobalTileSelected)
+            changed := SetGlobalPaletteResult(hex, true, true)
+    } else {
+        changed := false
     }
-    MiniColorSampleKey := brushKey
-    MiniColorSampleHex := hex
+    GlobalColorSampleKey := brushKey
+    GlobalColorSampleHex := hex
     return changed
 }
 
@@ -8048,7 +7949,7 @@ RefreshUiAState(hwnd)
 ; =====================================
 ; CURRENT TOOL DETECTION
 ; =====================================
-GetCurrentToolId(hwnd := 0, searchAllWindows := false)
+GetCurrentToolId(hwnd := 0, searchAllWindows := false, knownRoot := "")
 {
     global NavWinExe, PropsPanelId, PropsWaterSuffix, PropsOpacitySuffix
     if (!hwnd)
@@ -8060,7 +7961,7 @@ GetCurrentToolId(hwnd := 0, searchAllWindows := false)
     try {
         for panelHwnd in panelHwnds {
             try {
-                root := UIA.ElementFromHandle(panelHwnd)
+                root := (panelHwnd = hwnd && knownRoot) ? knownRoot : UIA.ElementFromHandle(panelHwnd)
                 panel := root.FindFirst({AutomationId: PropsPanelId})
                 if (!panel)
                     continue
@@ -8170,9 +8071,29 @@ FindStickyIdentityByFavoriteName(category, favoriteName)
 ;                       and the returned name/key follow the Sticky stored for that Favorites brush
 ; Only the periodic read of SyncDotColor uses the cache; every other caller keeps the plain search
 ; (script-driven changes are not physical input, so a cached "absent" could be stale for them).
-GetBrushListPanel(panelId, periodic)
+GetBrushListPanel(panelId, periodic, hwnd := 0, knownRoot := "")
 {
-    return periodic ? FindBrushListPanelCached(panelId) : FindBrushCategoryPanel(panelId)
+    if (periodic)
+        return FindBrushListPanelCached(panelId)
+
+    ; Docked panels usually share the Properties window tree; search it before all Rebelle windows.
+    if (knownRoot) {
+        try {
+            panel := knownRoot.FindFirst({AutomationId: panelId})
+            if (panel)
+                return panel
+        } catch {
+        }
+    } else if (hwnd) {
+        try {
+            root := UIA.ElementFromHandle(hwnd)
+            panel := root.FindFirst({AutomationId: panelId})
+            if (panel)
+                return panel
+        } catch {
+        }
+    }
+    return FindBrushCategoryPanel(panelId)
 }
 
 ; Same result as FindBrushCategoryPanel, for the periodic brush read only. A found panel is reused
@@ -8206,7 +8127,7 @@ FindBrushListPanelCached(panelId)
     return ""
 }
 
-ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false)
+ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hwnd := 0, knownRoot := "")
 {
     global BrushListPrevL, BrushListPrevF, BrushListLastSource
 
@@ -8215,14 +8136,14 @@ ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false)
 
     lname := "", lvis := false, fname := ""
     try {
-        lpanel := GetBrushListPanel(GetBrushCategoryPanelId(category), periodic)
+        lpanel := GetBrushListPanel(GetBrushCategoryPanelId(category), periodic, hwnd, knownRoot)
         lname := GetSelectedListItemName(lpanel)
         lvis := (lname != "") && !lpanel.IsOffscreen
     } catch {
     }
     try {
         ; Favorites keeps its selection while another category is shown: only a visible panel counts.
-        fpanel := GetBrushListPanel(GetBrushCategoryPanelId("FAVORITE"), periodic)
+        fpanel := GetBrushListPanel(GetBrushCategoryPanelId("FAVORITE"), periodic, hwnd, knownRoot)
         if (fpanel && !fpanel.IsOffscreen)
             fname := GetSelectedListItemName(fpanel)
     } catch {
@@ -8268,7 +8189,8 @@ GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
     panelHwnds := searchAllWindows ? WinGetList("ahk_group " . NavWinExe) : [hwnd]
     for panelHwnd in panelHwnds {
         try {
-            toolId := GetCurrentToolId(panelHwnd)
+            root := UIA.ElementFromHandle(panelHwnd)
+            toolId := GetCurrentToolId(panelHwnd, false, root)
             if (!toolId)
                 continue
 
@@ -8278,7 +8200,6 @@ GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
                 OpacityEl := ""
             }
 
-            root := UIA.ElementFromHandle(panelHwnd)
             panel := root.FindFirst({AutomationId: PropsPanelId})
             if (!panel)
                 continue
@@ -8301,7 +8222,8 @@ GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
 
             nameSource := ""
             favoriteName := ""
-            brushName := ResolveSelectedBrushName(category, &nameSource, &favoriteName, periodic)
+            brushName := ResolveSelectedBrushName(category, &nameSource, &favoriteName
+                , periodic, panelHwnd, root)
             if (brushName = "") {
                 ; No brush list is on screen: keep the identity already known for this very
                 ; brush (same category, same label) instead of reading it from the label.
@@ -8553,7 +8475,7 @@ SyncDotColor()
     global LastDotSyncKey, RecallDepth, RecallSerial, GlobalTileSelected
     global MiniPadSourceKey, MiniPadTintColor, MiniPadAnodyneMode
     global MiniPadLastDotColor, MiniPadLastDotAppliedColor
-    global MiniGlobalColorSampleCold
+    global GlobalColorSampleCold
     global CachedBrushInfo, CachedBrushHwnd, CachedBrushPanelHwnd
     global LastBrushCheck, LastBrushSearch, BrushReadFailed, LastCmdBrushKnown
     global StickyBrushValues, ActiveStickyKey, GlobalColor
@@ -8756,19 +8678,19 @@ SyncDotColor()
             refreshStickySquares := true
         }
     }
-    if (StickyDisplayMode = "Mini") {
-        if (IsObject(brush) && currentStickyId = "") {
-            if (!GlobalTileSelected && ActiveStickyKey = "" && !StickyHoldActive)
+    if (IsObject(brush) && currentStickyId = "") {
+        if (StickyDisplayMode = "Mini" && !GlobalTileSelected
+            && ActiveStickyKey = "" && !StickyHoldActive)
                 SetMiniPadAnodyneMode(true)
-            if (MirrorMiniGlobalColorFromLive(brush.key, newPureColor)) {
-                refreshStickySquares := true
-                SaveStickyPresets()
-            }
-        } else if (currentStickyId != "") {
-            SetMiniPadAnodyneMode(false)
-            MiniGlobalColorSampleCold := false
-            InvalidateMiniGlobalColorSample()
+        if (MirrorGlobalColorFromLive(brush.key, newPureColor)) {
+            refreshStickySquares := true
+            SaveStickyPresets()
         }
+    } else if (currentStickyId != "") {
+        if (StickyDisplayMode = "Mini")
+            SetMiniPadAnodyneMode(false)
+        GlobalColorSampleCold := false
+        InvalidateGlobalColorSample()
     }
     if (IsObject(brush) && currentStickyId = "")
         SpreadExitColor := ""
@@ -8856,7 +8778,7 @@ RunPendingPipette()
 PipetteStickyToCurrentBrush(key, hwnd, colorOverride := "")
 {
     global StickyColors, StickyBrushValues, StickyGlobalTileKey
-    global GlobalColor, GlobalWater, GlobalOpacity
+    global GlobalColor, GlobalWater, GlobalOpacity, GlobalTileSelected
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor, MiniPadTintColor
     global RecallDepth, RecallSerial
 
@@ -8866,7 +8788,8 @@ PipetteStickyToCurrentBrush(key, hwnd, colorOverride := "")
     try {
         water := 0, opacity := -1
         if (key = StickyGlobalTileKey) {
-            color := GlobalColor, water := GlobalWater, opacity := GlobalOpacity
+            color := GetStickyPaletteDotColor(StickyGlobalTileKey)
+            water := GlobalWater, opacity := GlobalOpacity
         } else {
             if (!StickyColors.Has(key))
                 return
@@ -8894,6 +8817,9 @@ PipetteStickyToCurrentBrush(key, hwnd, colorOverride := "")
             MiniPadTintColor := GetStickyPaletteDotColor(targetStickyKey)
             UpdateBigStickyColor(targetStickyKey, MiniPadTintColor)
             MoveDotToPad(true)
+        } else if (IsObject(brush) && key != StickyGlobalTileKey && GlobalTileSelected) {
+            SetGlobalPaletteResult(color, true, true)
+            RefreshStickyTileRow()
         }
         if (opacity >= 0)
             WriteBrushValues(water, opacity)      ; looks up the fields of the current tool; water 0 = not written
@@ -8968,7 +8894,7 @@ ForgetLeftSticky(key)
 TryReturnToLeftSticky(brush)
 {
     global LeftSticky, LeftStickyMaxAgeMs, StickyColors, StickyBrushInfo, ActiveStickyKey, ActiveStickyByBrush
-    global StickySequenceActive, ReturnGlobalColor, GlobalColor
+    global StickySequenceActive, ReturnGlobalColor, GlobalColor, StickyGlobalTileKey
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor, MiniPadTintColor
     global RecallDepth, RecallSerial, LastObservedBrushKey, LastRecallTick
 
@@ -9002,7 +8928,7 @@ TryReturnToLeftSticky(brush)
         return
     ActiveStickyKey := key
     if (!StickySequenceActive) {
-        ReturnGlobalColor := GlobalColor
+        ReturnGlobalColor := GetStickyPaletteDotColor(StickyGlobalTileKey)
         StickySequenceActive := true
     }
     ActiveStickyByBrush[brush.key] := key
@@ -9056,7 +8982,10 @@ LeaveActiveSticky(brush)
             preview := ""
         LeftSticky := {key: leftKey, preview: preview, tick: A_TickCount}
     }
-    if (!SpreadStickyColorEnabled && ReturnGlobalColor != "")
+    if (SpreadStickyColorEnabled && IsObject(brush)
+        && GetStickyModeKey(brush) = "" && RegExMatch(SpreadExitColor, "i)^[0-9a-f]{6}$"))
+        SetGlobalSpreadColor(SpreadExitColor)
+    else if (!SpreadStickyColorEnabled && ReturnGlobalColor != "")
         ApplyReturnGlobalColor(brush, ReturnGlobalColor)
     StickySequenceActive := false
     ReturnGlobalColor := ""
@@ -9353,6 +9282,7 @@ IsMouseOverXYPad()
         return false
     MouseGetPos &x, &y
     return PointInPadRect(x, y, MiniPadRect) || PointInPadRect(x, y, MiniPadCmdRect)
+        || IsPressOnMiniPadDot()
 }
 
 PointInPadRect(x, y, rect)
@@ -9371,9 +9301,10 @@ GetXYPositionFast(mX, mY, &pctX, &pctY, clamp := false)
     if (!MiniPadVisible)
         return "outside"
     if (!clamp) {
-        if (PointInPadRect(mX, mY, MiniPadCmdRect))
+        onDot := IsPressOnMiniPadDot()
+        if (!onDot && PointInPadRect(mX, mY, MiniPadCmdRect))
             return GetBigStickyCommandAction(mY - MiniPadCmdRect.t)
-        if (!PointInPadRect(mX, mY, MiniPadRect))
+        if (!PointInPadRect(mX, mY, MiniPadRect) && !onDot)
             return "outside"
     }
     zone := MiniPadSize - 2
@@ -9641,6 +9572,15 @@ GetMiniPadRenderColors(liveColor, &leftColor, &rightColor, &influenceColor := ""
         return
     }
 
+    if (StickyPaletteResults.Has(StickyGlobalTileKey)) {
+        paletteLayout := true
+        leftColor := NormalizeStickyHexColor(GlobalColor)
+        rightColor := NormalizeStickyHexColor(StickyPaletteResults[StickyGlobalTileKey])
+        if (StickyInfluenceColors.Has(StickyGlobalTileKey))
+            influenceColor := NormalizeStickyHexColor(StickyInfluenceColors[StickyGlobalTileKey])
+        return
+    }
+
     if (GlobalColorBase != "") {
         old := NormalizeStickyHexColor(GlobalColorBase)
         if (old != NormalizeStickyHexColor(liveColor)) {
@@ -9698,7 +9638,7 @@ ShowOSD(Text, Duration := 2000)
     }
 
     MyGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x20")
-    MyGui.BackColor := "161616"
+    MyGui.BackColor := "3a3a3a"
     MyGui.MarginX := 16
     MyGui.MarginY := 12
     MyGui.SetFont("s11 Bold cWhite", "Segoe UI")
