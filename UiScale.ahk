@@ -162,10 +162,10 @@ UiMini()
     static cachedScale := 0, cached := ""
 
     if (cachedScale != UiScalePercent) {
-        tile := UiS(20)
-        stepX := UiS(22)
-        clusterH := UiS(66)
-        cached := {tile: tile, stepX: stepX, gap: stepX - tile, stepY: UiS(24), nameMinW: UiS(56)
+        tile := UiS(22)
+        stepX := UiS(24)
+        clusterH := UiS(68)
+        cached := {tile: tile, stepX: stepX, gap: stepX - tile, stepY: UiS(26), nameMinW: UiS(56)
             , labelGap: UiS(4), groupGap: UiS(6), clusterGap: UiS(4), clusterH: clusterH
             , rowStep: clusterH + UiS(6), nameY: UiS(26), nameH: UiS(20), titleH: UiS(20)
             , titleGap: UiS(2), categorySpacing: UiS(10), vClusterGap: UiS(6), colMin: UiS(30)
