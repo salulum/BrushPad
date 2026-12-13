@@ -1,0 +1,2281 @@
+; =====================================================================
+; RebelleHost.ahk  -  everything that talks to Rebelle (through UIA)
+; Included by the main script (#Include). Do not run it on its own.
+;   A  Favorites panel: groups, tabs, brush items, delete
+;   B  Sticky brush recall: UIA item cache and selection
+;   C  Brush reading and selection (current brush, tool id, lists, panels)
+;   D  Properties and color: water / opacity / HEX read and write
+;   E  Rebelle window
+;   F  UIA primitives   G  Brush categories   H  Favorites groups and items   I  Brush name, water scan
+; This is the layer to rewrite for another host application: the rest of the script only
+; calls these functions (GetCurrentBrushInfo, TryReadCurrentHex, ApplyStickyColor, SelectStickyBrush...).
+; Moved here without any change of code. What this file still takes from the main script:
+;   Utility functions left in BrushPad.ahk on purpose (generic, not Rebelle-specific):
+;     ShowOSD (message on screen), NormalizeBrushName (text), SafeMapDelete (Map helper),
+;     IsPhysicalLButtonDown (mouse state).
+;   Sticky model lookup (the only call into the Sticky data): FindStickyIdentityByFavoriteName.
+;   Globals of the main script read here (to be turned into parameters later):
+;     FavoritesTargetGroup, CachedBrushInfo, CachedBrushPanelHwnd, LastToolId, LastFavoriteGroupList,
+;     GlobalWater, GlobalOpacity, PureColor, NavWinExe, SyncAwaitingGesture, SyncIdleSafetyMs.
+; =====================================================================
+
+; ---- Rebelle UI identifiers and cached UIA elements -----------------------------------------
+global PropsPanelId := "MainWindow.DockProperties.PanelControls"
+global PropsWaterSuffix := ".frameToolSettings.spinboxWater"
+global PropsOpacitySuffix := ".frameToolSettings.spinboxOpacity"
+global ColorPanelId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet"
+global MixingPaletteCanvasId := "MainWindow.DockPaleteMixer.PanelColorMixingPalette.ImageWidget"
+global ColorHexId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet.color_panel_splitter.widget.widget_color_sliders.frameSliders.frameHEX.lineEditHEX"
+global WaterEl := ""
+global OpacityEl := ""
+global HexEl := ""
+global LastWaterValue := 50
+global LastOpacityValue := 100
+global BrushUiaCache := Map()
+global StickyItemCache := Map()
+global StickyFavoritesCacheDirty := false
+global StickyCacheWindowSig := ""
+global StickyListCache := ""
+global StickyCategoryPanelCache := ""
+global StickyGroupHeaderCache := ""
+global FavoriteTabCache := ""
+global RecentTabCache := ""
+global FavoriteTabsWindowSig := ""
+global PropsElCache := Map()
+global CategorySwitched := false
+global BrushListPanelCache := Map()      ; panel AutomationId -> UIA element (periodic brush read only)
+global BrushListPanelMissTick := Map()   ; panel AutomationId -> tick when it was found absent
+
+; =====================================================================
+; Favorites panel: groups, tabs, brush items, delete
+; =====================================================================
+
+; Makes sure the brush is in Favorites (group 'Sticky').
+; Returns {status, name, detail}, status = "exists" | "added" | "nogroup" | "unseen"
+; (name = full brush name as listed in Favorites). Throws on UIA failure.
+EnsureBrushInFavorites(info)
+{
+    global FavoritesTargetGroup
+
+    brushName := GetFullBrushName(info)
+
+    ; Copy the current brush preset
+    Send "^+c"
+    Sleep 50
+
+
+
+    ; Reach Favorites
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    panel := FindBrushCategoryPanel(categoryId)
+    if (!panel || !IsUiaElementAlive(panel)) {
+        if (!TrySwitchCategoryByShortcut("FAVORITE", categoryId, &panel))
+            throw Error("Favorites category not reachable")
+    }
+    if (!EnsureFavoriteTabSelected())
+        throw Error("Could not open the Favorite tab.")
+
+    box := GetFavoritesBox(categoryId, panel)
+    if (!box)
+        throw Error("Favorites brush box not found")
+
+    header := FindFavoriteGroupHeader(box)
+    if (!header)
+        return {status: "nogroup", name: brushName, detail: "", group: ""}
+
+        ; Select Sticky as the paste target
+    SelectFavoriteGroup(header)
+
+    box := GetFavoritesBox(categoryId, panel)
+    header := box ? FindFavoriteGroupHeader(box) : ""
+    if (!box || !header) {
+        Sleep 80
+        box := GetFavoritesBox(categoryId, panel)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+    }
+    if (!box || !header)
+        throw Error("Favorites Sticky group was lost")
+
+
+
+    ; Always wait and re-read the tree before any further click or paste:
+    ; stale coordinates can make Rebelle interpret a click as a brush move.
+    EnsureFavoriteGroupOpen(header)
+
+    box := GetFavoritesBox(categoryId, panel)
+    header := box ? FindFavoriteGroupHeader(box) : ""
+
+    if (!box || !header) {
+        Sleep 100
+        box := GetFavoritesBox(categoryId, panel)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+    }
+
+    if (!box || !header)
+        throw Error("Favorites Sticky group was lost while opening it")
+
+
+        
+
+    ; Snapshot only Sticky; copies in other groups do not count.
+    before := GetFavoriteGroupBrushNames(header)
+
+    if (FavoritesHasBrush(before, brushName)) {
+        return {status: "exists", name: brushName
+            , detail: SelectFavoriteBrush(brushName, panel), group: FavoritesTargetGroup}
+    }
+
+    ; Add it to Sticky even if it exists in a different Favorites group
+    Send "^+v"
+
+    start := A_TickCount
+    newName := WaitForNewFavorite(categoryId, before, 800, &after, &header, panel)
+    if (newName = "") {
+        if (!EnsureFavoriteTabSelected())
+            throw Error("Could not reopen the Favorite tab.")
+        box := GetFavoritesBox(categoryId, panel)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+        if (header) {
+            EnsureFavoriteGroupOpen(header)
+            Sleep 100
+        }
+        newName := WaitForNewFavorite(categoryId, before, 500, &after, &header, panel)
+
+        ; Confirm the new item after ensuring the Sticky list is visible.
+        if (newName = "") {
+            box := GetFavoritesBox(categoryId, panel)
+            header := box ? FindFavoriteGroupHeader(box) : ""
+            if (header) {
+                EnsureFavoriteGroupOpen(header)
+                Sleep 150
+            }
+            newName := WaitForNewFavorite(categoryId, before, 500, &after, &header, panel)
+        }
+    }
+
+    if (newName = "") {
+        return {status: "unseen", name: brushName, group: ""
+            , detail: "Items before/after : " . before.Length . " / " . after.Length}
+    }
+
+
+    detail := SelectFavoriteBrush(newName, panel)
+    return {status: "added", name: newName, group: FavoritesTargetGroup
+        , detail: detail}
+}
+
+GetFavoritesBox(categoryId, panel := "")
+{
+    if (!panel || !IsUiaElementAlive(panel))
+        panel := FindBrushCategoryPanel(categoryId)
+    if (!panel)
+        return ""
+    return panel.FindFirst({AutomationId: categoryId . ".frameBrushPresets.boxBrushPresets"})
+}
+
+FindFavoriteGroupHeader(box)
+{
+    global FavoritesTargetGroup
+
+    try {
+        return box.FindFirst({Name: FavoritesTargetGroup, Type: "Text"})
+    } catch {
+        return ""
+    }
+}
+
+ToggleFavoriteGroup(header)
+{
+    ; Clicking the arrow opens a closed group (and closes an open one)
+    images := header.Parent.FindAll({Type: "Image"}, 2)
+    if (images.Length = 0)
+        throw Error("The group header arrow image was not found.")
+    images[1].Click("left", 1, "", "", false, 0)
+}
+
+GetFavoriteGroupBrushNames(header)
+{
+    names := []
+    try {
+        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
+        if (!list)
+            return names
+
+        for item in list.FindAll({Type: "ListItem"}) {
+            try names.Push(item.Name)
+        }
+    }
+    return names
+}
+
+; Searches only the current Sticky list and returns fresh ListItem elements.
+FindFavoriteGroupBrushItemInList(header, brushName, &status, cacheGroupItems := false)
+{
+    global LastFavoriteGroupList, StickyItemCache
+
+    LastFavoriteGroupList := ""
+    status := "unknown"
+    if (!IsFavoriteStickyHeaderValid(header))
+        return ""
+
+    try {
+        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
+        if (!list)
+            return ""
+        LastFavoriteGroupList := list
+        wanted := NormalizeBrushName(brushName)
+        matchedItem := ""
+        for item in list.FindAll({Type: "ListItem"}) {
+            try {
+                itemName := NormalizeBrushName(item.Name)
+                if (cacheGroupItems && itemName != "" && !StickyItemCache.Has(itemName))
+                    StickyItemCache[itemName] := item
+                if (itemName = wanted && !matchedItem) {
+                    matchedItem := item
+                    if (!cacheGroupItems) {
+                        status := "found"
+                        return item
+                    }
+                }
+            }
+        }
+        if (matchedItem) {
+            status := "found"
+            return matchedItem
+        }
+        status := "missing"
+    } catch {
+    }
+    return ""
+}
+
+; Reuses the Sticky header when valid, but always reads the list items fresh.
+FindStickyFavoriteBrushItem(brushName, &status, &headerOut)
+{
+    global StickyGroupHeaderCache, LastFavoriteGroupList
+
+    LastFavoriteGroupList := ""
+    status := "unknown"
+    headerOut := IsFavoriteStickyHeaderValid(StickyGroupHeaderCache)
+        ? StickyGroupHeaderCache : ""
+    if (!headerOut) {
+        categoryId := GetBrushCategoryPanelId("FAVORITE")
+        box := GetFavoritesBox(categoryId)
+        headerOut := box ? FindFavoriteGroupHeader(box) : ""
+    }
+    if (!headerOut) {
+        status := "missing"
+        return ""
+    }
+    StickyGroupHeaderCache := headerOut
+
+    item := FindFavoriteGroupBrushItemInList(headerOut, brushName, &status)
+    return item
+}
+
+; Opens Sticky if needed, then selects the brush.
+SelectFavoriteBrushByOpeningGroup(brushName)
+{
+    global LastFavoriteGroupList
+
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    box := GetFavoritesBox(categoryId)
+    header := box ? FindFavoriteGroupHeader(box) : ""
+    if (!header)
+        return ""
+
+    EnsureFavoriteGroupOpen(header)
+
+    wanted := NormalizeBrushName(brushName)
+    Loop 6 {
+        box := GetFavoritesBox(categoryId)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+        if (!header)
+            return ""
+        item := ""
+        try {
+            list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
+            if (list) {
+                for candidate in list.FindAll({Type: "ListItem"}) {
+                    try {
+                        if (NormalizeBrushName(candidate.Name) = wanted) {
+                            item := candidate
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if (item) {
+            if (SelectStickyBrushItem(item, 500)) {
+                LastFavoriteGroupList := list
+                return item
+            }
+            break
+        }
+        Sleep 50
+    }
+
+    return ""
+}
+
+IsFavoriteTabSelected()
+{
+    if (!GetFavoriteTabElements(&favoriteTab, &recentTab))
+        return false
+
+    try {
+        return favoriteTab.TogglePattern.CurrentToggleState = 1
+            && recentTab.TogglePattern.CurrentToggleState = 0
+    } catch {
+        return false
+    }
+}
+
+EnsureFavoriteTabSelected()
+{
+    if (!GetFavoriteTabElements(&favoriteTab, &recentTab))
+        return false
+
+    try {
+        ; Fast path: already in the right state, nothing to click or wait for.
+        if (favoriteTab.TogglePattern.CurrentToggleState = 1
+            && recentTab.TogglePattern.CurrentToggleState = 0)
+            return 1                       ; already on Favorites: nothing changed
+    } catch {
+    }
+
+    try {
+        ; These two UIA checkboxes control separate Favorite and Recent views.
+        ; Turn Recent off before enabling Favorite so the displayed list changes.
+        recentState := recentTab.TogglePattern.CurrentToggleState
+        if (recentState != 0) {
+            recentTab.Click()
+            ; Rebelle may switch to Favorites by itself once Recent is off, and the toggle
+            ; state is read back with a delay. Clicking Favorite on that stale reading would
+            ; toggle it off again and fall back to Recent: give it a moment first.
+            start := A_TickCount
+            while (A_TickCount - start < 200
+                && favoriteTab.TogglePattern.CurrentToggleState != 1)
+                Sleep 10
+        }
+
+        if (favoriteTab.TogglePattern.CurrentToggleState != 1)
+            favoriteTab.Click()
+
+        start := A_TickCount
+        while (A_TickCount - start < 500) {
+            if (favoriteTab.TogglePattern.CurrentToggleState = 1
+                && recentTab.TogglePattern.CurrentToggleState = 0)
+                return 2                   ; switched to Favorites
+            Sleep 20
+        }
+    } catch {
+    }
+    return false
+}
+
+GetFavoriteTabElements(&favoriteTab, &recentTab)
+{
+    global FavoriteTabCache, RecentTabCache, FavoriteTabsWindowSig
+
+    sig := GetRebelleWindowSig()
+    if (sig != FavoriteTabsWindowSig) {
+        FavoriteTabCache := ""
+        RecentTabCache := ""
+        FavoriteTabsWindowSig := sig
+    }
+
+    if (!IsUiaElementAlive(FavoriteTabCache)
+        || !IsUiaElementAlive(RecentTabCache)) {
+        FavoriteTabCache := ""
+        RecentTabCache := ""
+
+        panelId := GetBrushCategoryPanelId("FAVORITE")
+        favoriteTabId := panelId . ".frameBrushPresets.buttonShowFavoriteBrushes"
+        recentTabId := panelId . ".frameBrushPresets.buttonShowBrushHistory"
+        FavoriteTabCache := FindRebelleElement({AutomationId: favoriteTabId})
+        RecentTabCache := FindRebelleElement({AutomationId: recentTabId})
+    }
+
+    favoriteTab := FavoriteTabCache
+    recentTab := RecentTabCache
+    return !!favoriteTab && !!recentTab
+}
+
+IsFavoriteStickyHeaderValid(header)
+{
+    global FavoritesTargetGroup
+
+    if (!header || !IsUiaElementAlive(header))
+        return false
+    try {
+        return NormalizeBrushName(header.Name) = NormalizeBrushName(FavoritesTargetGroup)
+    } catch {
+        return false
+    }
+}
+
+GetFavoriteGroupOpenStateByHeight(header)
+{
+    if (!IsFavoriteStickyHeaderValid(header))
+        return -1
+
+    try {
+        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
+        if (!list)
+            return -1
+        rect := list.Location
+        if (!IsNumber(rect.h))
+            return -1
+        return rect.h > 0 ? 1 : 0
+    } catch {
+    }
+    return -1
+}
+
+; Opens Favorites > Sticky before a deletion selection.
+EnsureFavoriteStickyGroupOpen(&headerOut)
+{
+    global FavoritesTargetGroup, StickyGroupHeaderCache
+
+    headerOut := ""
+    if (!EnsureBrushCategoryVisible("FAVORITE", &panel))
+        throw Error("Could not open the Favorite brush category.")
+
+    tabResult := EnsureFavoriteTabSelected()
+    if (!tabResult)
+        throw Error("Could not open the Favorite tab.")
+    if (tabResult = 2)
+        Sleep 120
+
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    box := GetFavoritesBox(categoryId)
+    header := box ? FindFavoriteGroupHeader(box) : ""
+    if (!header)
+        throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found.")
+
+    EnsureFavoriteGroupOpen(header)
+    box := GetFavoritesBox(categoryId)
+    headerOut := box ? FindFavoriteGroupHeader(box) : ""
+    if (!headerOut)
+        throw Error("Favorites group '" . FavoritesTargetGroup . "' was lost after opening it.")
+    StickyGroupHeaderCache := headerOut
+    return true
+}
+
+; True when el, or one of its ancestors, has this AutomationId.
+UiaHasAncestorId(el, automationId)
+{
+    try {
+        Loop 20 {
+            if (!el)
+                return false
+            if (el.AutomationId = automationId)
+                return true
+            el := el.Parent
+        }
+    } catch {
+    }
+    return false
+}
+
+; Last check before Ctrl+Backspace, which deletes what is selected in the list that has the keyboard focus.
+; Everything must point at Favorites: the brushes to delete are selected and inside the Favorites panel (never a
+; brush of its original category), Favorites (not Recent) is the displayed view, and the keyboard focus is inside
+; the Favorites panel. At the slightest doubt nothing is deleted.
+CanSendBrushDelete(items, &reason, source := "")
+{
+    global NavWinExe
+
+    reason := ""
+    if (!WinActive("ahk_group " . NavWinExe)) {
+        reason := "Rebelle is not active"
+        return false
+    }
+    favoriteId := GetBrushCategoryPanelId("FAVORITE")
+    for item in items {
+        if (!IsUiaElementAlive(item) || !IsBrushSelected(item)) {
+            reason := "a brush is not selected in Favorites"
+            return false
+        }
+        if (!UiaHasAncestorId(item, favoriteId)) {
+            reason := "a brush is not in the Favorites panel"
+            return false
+        }
+    }
+    try {
+        if (GetFavoriteTabElements(&favoriteTab, &recentTab)
+            && (favoriteTab.TogglePattern.CurrentToggleState != 1
+                || recentTab.TogglePattern.CurrentToggleState != 0)) {
+            reason := "Favorites is not the displayed view"
+            return false
+        }
+    } catch {
+    }
+    focused := ""
+    try focused := UIA.GetFocusedElement()
+    focusInFavorites := focused && UiaHasAncestorId(focused, favoriteId)
+    if (!focusInFavorites) {
+        reason := "the keyboard focus is not in Favorites"
+        return false
+    }
+    return true
+}
+
+IsRebelleDeleteConfirmation(hwnd, expectedPid, expectedNames)
+{
+    try {
+        if (WinGetPID("ahk_id " . hwnd) != expectedPid)
+            return false
+
+        root := UIA.ElementFromHandle(hwnd)
+        if (root.Type != 50032 || root.AutomationId != "MainWindow.MessageBox"
+            || root.ClassName != "QMessageBox")
+            return false
+
+        label := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_label"})
+        if (!label)
+            return false
+
+        message := NormalizeBrushName(label.Name)
+        if (!expectedNames.Length)
+            return false
+        for brushName in expectedNames
+            if (!InStr(message, NormalizeBrushName(brushName)))
+                return false
+
+        buttonBox := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_buttonbox"
+            , ClassName: "QDialogButtonBox"})
+        return buttonBox && buttonBox.FindAll({Type: "Button"}).Length = 3
+    } catch {
+        return false
+    }
+}
+
+; =====================================================================
+; Sticky brush recall: UIA item cache and selection
+; =====================================================================
+
+; Sticky stored in Favorites : select the copy there (full name, group 'Sticky').
+; If it is gone, error msg
+; ---- Sticky recall UIA cache -------------------------------------------------------
+; After the first recall, the repeated root-level UIA searches (Favorites panel, tabs, group
+; list) are skipped. They are slow when the brush panel is docked, because the UIA tree is
+; then the whole main window. Every cached element is validated (visible, same name) before
+; use, and any doubt falls back to the original full lookup: a floating panel never pays
+; more than a few property reads.
+ClearStickyUiaCache()
+{
+    global StickyItemCache, StickyListCache, StickyCategoryPanelCache, StickyGroupHeaderCache
+    global FavoriteTabCache, RecentTabCache, FavoriteTabsWindowSig
+
+    StickyItemCache := Map()
+    StickyListCache := ""
+    StickyCategoryPanelCache := ""
+    StickyGroupHeaderCache := ""
+    FavoriteTabCache := ""
+    RecentTabCache := ""
+    FavoriteTabsWindowSig := ""
+}
+
+InvalidateStickyItemsAfterFavoriteRemoval()
+{
+    global StickyItemCache, StickyListCache, LastFavoriteGroupList
+    global StickyFavoritesCacheDirty
+
+    StickyItemCache := Map()
+    StickyListCache := ""
+    LastFavoriteGroupList := ""
+    StickyFavoritesCacheDirty := true
+}
+
+IsStickyItemValid(item, wanted)
+{
+    if (!item || !IsUiaElementAlive(item))
+        return false
+    try {
+        if (NormalizeBrushName(item.Name) != wanted)
+            return false
+        r := item.BoundingRectangle
+        return r.r > r.l && r.b > r.t
+    } catch {
+        return false
+    }
+}
+
+GetStickyItemFromCache(wanted)
+{
+    global StickyItemCache, StickyListCache, StickyCacheWindowSig
+
+    ; A different set of Rebelle windows (panel floating <-> docked) makes every cached element stale.
+    sig := GetRebelleWindowSig()
+    if (sig != StickyCacheWindowSig) {
+        ClearStickyUiaCache()
+        StickyCacheWindowSig := sig
+    }
+
+    if (StickyItemCache.Has(wanted)) {
+        item := StickyItemCache[wanted]
+        if IsStickyItemValid(item, wanted)
+            return item
+        StickyItemCache.Delete(wanted)
+    }
+    if (!StickyListCache || !IsUiaElementAlive(StickyListCache)) {
+        StickyListCache := ""
+        return ""
+    }
+    ; The Sticky group list is known and visible: only look inside it (no root search).
+    try {
+        for candidate in StickyListCache.FindAll({Type: "ListItem"}) {
+            try {
+                if (NormalizeBrushName(candidate.Name) = wanted) {
+                    StickyItemCache[wanted] := candidate
+                    return candidate
+                }
+            }
+        }
+    } catch {
+        StickyListCache := ""
+    }
+    return ""
+}
+
+TrySelectStickyBrushFromCache(info, brushKey, contextReady := false)
+{
+    global CachedBrushInfo, CachedBrushPanelHwnd, StickyItemCache, StickyCacheWindowSig
+    global StickyCategoryPanelCache
+
+    ; A different brush cannot be clicked before the Favorites context is ready.
+    ; Reuse the current selection when it is already the requested Sticky brush.
+    if (!contextReady && (!IsObject(CachedBrushInfo) || CachedBrushInfo.key != brushKey))
+        return false
+    ; The original brush is selected in its category (not the Favorites copy): the Favorites item may
+    ; still look selected (stale), so the full route that opens Favorites must run.
+    if (!contextReady && CachedBrushInfo.HasOwnProp("nameSource") && CachedBrushInfo.nameSource = "list")
+        return false
+
+    ; Only use cached items for a docked panel; floating-panel behavior stays unchanged.
+    mainHwnd := GetMainNavWindowHwnd()
+    if (!mainHwnd || CachedBrushPanelHwnd != mainHwnd)
+        return false
+
+    sig := GetRebelleWindowSig()
+    if (sig != StickyCacheWindowSig) {
+        ClearStickyUiaCache()
+        StickyCacheWindowSig := sig
+        return false
+    }
+
+    ; A cached ListItem can resolve to the same row index in another visible category.
+    ; Only click it while the Favorites category panel itself is still visible.
+    if (!IsUiaElementAlive(StickyCategoryPanelCache))
+        return false
+
+    wanted := NormalizeBrushName(info.fullName)
+    if (wanted = "" || !StickyItemCache.Has(wanted))
+        return false
+
+    item := StickyItemCache[wanted]
+    if (!IsStickyItemValid(item, wanted)) {
+        StickyItemCache.Delete(wanted)
+        return false
+    }
+
+    if (IsObject(CachedBrushInfo) && CachedBrushInfo.key = brushKey && IsBrushSelected(item))
+        return true
+
+    try {
+        if (SelectStickyBrushItem(item, 500))
+            return true
+    } catch {
+    }
+    StickyItemCache.Delete(wanted)
+    return false
+}
+
+SelectStickyBrush(info, brushKey)
+{
+    global FavoritesTargetGroup, StickyItemCache, StickyListCache, StickyCategoryPanelCache
+    global StickyGroupHeaderCache, StickyCacheWindowSig, LastFavoriteGroupList, CachedBrushPanelHwnd
+
+    if (info.location != "FAVORITE" || info.fullName = "")
+        throw Error("Brush is not registered in Favorites > Sticky.")
+
+    wanted := NormalizeBrushName(info.fullName)
+    mainHwnd := GetMainNavWindowHwnd()
+    docked := mainHwnd && (CachedBrushPanelHwnd = mainHwnd)
+    if (docked) {
+        ; Switch to Favorites before using any cached ListItem; its row index is shared
+        ; with whichever brush category was previously active.
+        activated := ActivateFavoriteBrushCategory()
+        if (!activated)
+            throw Error("Favorites could not be opened.")
+    }
+    sig := GetRebelleWindowSig()
+    if (sig != StickyCacheWindowSig) {
+        ClearStickyUiaCache()
+        StickyCacheWindowSig := sig
+    }
+    if (!docked)
+        ClearStickyUiaCache()
+    favoritePanel := IsUiaElementAlive(StickyCategoryPanelCache) ? StickyCategoryPanelCache : ""
+    if (!favoritePanel && !EnsureBrushCategoryVisible("FAVORITE", &favoritePanel))
+        throw Error("Favorites could not be opened.")
+    tabResult := EnsureFavoriteTabSelected()
+    if (!tabResult)
+        throw Error("Could not open the Favorite tab to check Favorites > "
+            . FavoritesTargetGroup . ".")
+    ; Coming from Recent: the list is rebuilt after the switch. Looking for the Sticky group
+    ; or clicking a cached row before that lands on the old content.
+    if (tabResult = 2)
+        Sleep 120
+
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    header := IsFavoriteStickyHeaderValid(StickyGroupHeaderCache) ? StickyGroupHeaderCache : ""
+    if (!header) {
+        box := GetFavoritesBox(categoryId)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+        if (!header)
+            throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found.")
+        StickyGroupHeaderCache := header
+    }
+    groupState := GetFavoriteGroupOpenStateByHeight(header)
+    if (groupState != 1) {
+        groupState := EnsureFavoriteGroupOpen(header)
+        if (groupState = 2) {
+            box := GetFavoritesBox(categoryId)
+            header := box ? FindFavoriteGroupHeader(box) : ""
+            if (!header)
+                throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found after opening it.")
+            StickyGroupHeaderCache := header
+            Sleep 80
+        }
+    }
+
+    ; Open Sticky before clicking cached or hidden ListItems.
+    if (docked && groupState != 2 && TrySelectStickyBrushFromCache(info, brushKey, true))
+        return
+
+    LastFavoriteGroupList := ""
+
+    item := ""
+    membership := "unknown"
+    try {
+        item := GetFavoriteGroupBrushItem(info.fullName, &membership, &header, true)
+    } catch {
+        membership := "unknown"
+    }
+    if (membership != "found" || !item || !IsFavoriteTabSelected()) {
+        if (!EnsureFavoriteTabSelected())
+            throw Error("Could not open the Favorite tab to check Favorites > "
+                . FavoritesTargetGroup . ".")
+        Sleep 120
+        item := ""
+        membership := "unknown"
+        try {
+            item := GetFavoriteGroupBrushItem(info.fullName, &membership, &header, true)
+        } catch {
+            membership := "unknown"
+        }
+        if (membership = "missing")
+            throw Error("The brush for this Sticky was not found in Favorites > "
+                . FavoritesTargetGroup . ". You can delete this Sticky.")
+        if (membership != "found" || !item)
+            throw Error("Could not check Favorites > " . FavoritesTargetGroup . ".")
+    }
+
+    if (!SelectStickyBrushItem(item, 500)) {
+        ; A closed group keeps its items in the UIA tree (hidden), so verify selection
+        ; and refresh after opening it before retrying.
+        item := SelectFavoriteBrushByOpeningGroup(info.fullName)
+        if (!item)
+            throw Error("Could not select the brush in Favorites > " . FavoritesTargetGroup . ".")
+    }
+
+    ; Remember the element and its Sticky group list for the next recalls.
+    StickyItemCache[wanted] := item
+    if (LastFavoriteGroupList)
+        StickyListCache := LastFavoriteGroupList
+    StickyCategoryPanelCache := favoritePanel
+    StickyGroupHeaderCache := header
+}
+
+; =====================================================================
+; Brush reading and selection (current brush, tool id, lists, panels)
+; =====================================================================
+
+GetCachedElement(cacheKey)
+{
+    global BrushUiaCache
+
+    if (!BrushUiaCache.Has(cacheKey))
+        return ""
+    el := BrushUiaCache[cacheKey]
+    if (IsUiaElementAlive(el))
+        return el
+    BrushUiaCache.Delete(cacheKey)
+    return ""
+}
+
+GetCachedBrushItem(cacheKey, name)
+{
+    global BrushUiaCache
+
+    el := GetCachedElement(cacheKey)
+    if (!el)
+        return ""
+    try {
+        if (StrLower(Trim(el.Name)) = StrLower(name))
+            return el
+    } catch {
+    }
+    BrushUiaCache.Delete(cacheKey)
+    return ""
+}
+
+IsTextFieldFocused()
+{
+    try {
+        el := UIA.GetFocusedElement()
+        return el && el.Type = 50004
+    } catch {
+        return false
+    }
+}
+
+SelectBrush(info, key, activateWithMouse := false, knownPanel := "")
+{
+    global BrushUiaCache, CategorySwitched
+
+    panelKey := "panel|" . info.category
+    itemKey := "item|" . key
+    buttonId := GetBrushCategoryButtonId(info.category)
+    buttonKey := "btn|" . buttonId
+
+    hadCache := BrushUiaCache.Has(panelKey) || BrushUiaCache.Has(itemKey)
+        || BrushUiaCache.Has(buttonKey)
+    CategorySwitched := false
+    try {
+        SelectBrushOnce(info, key, activateWithMouse, knownPanel)
+        return
+    } catch as err {
+        if (!hadCache)
+            throw err
+    }
+
+    SafeMapDelete(BrushUiaCache, panelKey)
+    SafeMapDelete(BrushUiaCache, itemKey)
+    SafeMapDelete(BrushUiaCache, buttonKey)
+    CategorySwitched := false
+    SelectBrushOnce(info, key, activateWithMouse)
+}
+
+SelectBrushOnce(info, key, activateWithMouse := false, knownPanel := "")
+{
+    global BrushUiaCache, CategorySwitched, CachedBrushInfo
+    global FavoritesTargetGroup
+
+    categoryId := GetBrushCategoryPanelId(info.category)
+    panelKey := "panel|" . info.category
+    itemKey := "item|" . key
+
+    currentCategory := IsObject(CachedBrushInfo) ? CachedBrushInfo.category : ""
+    categoryPanel := ""
+    if (currentCategory = info.category)
+        categoryPanel := GetCachedElement(panelKey)
+    else {
+        SafeMapDelete(BrushUiaCache, panelKey)
+        SafeMapDelete(BrushUiaCache, itemKey)
+    }
+    if (!categoryPanel && knownPanel && IsUiaElementAlive(knownPanel))
+        categoryPanel := knownPanel
+    if (!categoryPanel)
+        categoryPanel := FindBrushCategoryPanel(categoryId)
+
+    if (!categoryPanel && TrySwitchCategoryByShortcut(info.category, categoryId, &categoryPanel)) {
+        CategorySwitched := true
+    }
+    if (!categoryPanel) {
+        buttonId := GetBrushCategoryButtonId(info.category)
+        if (buttonId = "")
+            throw Error("Cannot switch to brush category: " . info.category)
+        buttonKey := "btn|" . buttonId
+        categoryButton := GetCachedElement(buttonKey)
+        if (!categoryButton) {
+            categoryButton := FindRebelleElement({AutomationId: buttonId})
+            if (!categoryButton)
+                throw Error("Brush category button was not found: " . buttonId)
+            BrushUiaCache[buttonKey] := categoryButton
+        }
+        PerformUiaActionWithoutMouse(categoryButton, "switch brush category")
+        CategorySwitched := true
+
+        Loop 60 {
+            categoryPanel := FindBrushCategoryPanel(categoryId)
+            if (categoryPanel && IsUiaElementAlive(categoryPanel))
+                break
+            Sleep 30
+        }
+    }
+    if (!categoryPanel)
+        throw Error("Brush category panel was not found: " . info.category)
+
+    if (info.group != "") {
+        if (StrLower(info.category) != "favorite"
+            || NormalizeBrushName(info.group) != NormalizeBrushName(FavoritesTargetGroup))
+            throw Error("Unexpected brush group for Favorites selection: " . info.group)
+
+        groupHeader := categoryPanel.FindFirst({Name: info.group, Type: "Text"})
+        if (!groupHeader)
+            throw Error("Brush group was not found: " . info.group)
+        openResult := EnsureFavoriteGroupOpen(groupHeader)
+
+        ; Already open (1): the panel is unchanged. Only re-read it after we opened the group.
+        if (openResult != 1 || !IsUiaElementAlive(categoryPanel))
+            categoryPanel := FindBrushCategoryPanel(categoryId)
+        if (!categoryPanel)
+            throw Error("Favorites panel disappeared after opening Sticky.")
+        SafeMapDelete(BrushUiaCache, itemKey)
+    }
+    BrushUiaCache[panelKey] := categoryPanel
+
+    if (CategorySwitched)
+        SafeMapDelete(BrushUiaCache, itemKey)
+    brush := GetCachedBrushItem(itemKey, info.name)
+    if (!brush)
+        brush := FindBrushListItem(categoryPanel, info.name)
+    if (brush && CategorySwitched)
+        WaitUiaElementSettled(brush, 500)
+    if (brush && (activateWithMouse || !IsBrushSelected(brush)))
+        SelectBrushItem(brush, activateWithMouse, 250)
+
+    if (!brush)
+        throw Error("Brush was not found in the category: " . info.name)
+
+    if (!IsBrushSelected(brush)) {
+        SelectBrushItem(brush, activateWithMouse, 400)
+    }
+    if (!IsBrushSelected(brush))
+        throw Error("Rebelle did not select the brush.")
+
+    BrushUiaCache[itemKey] := brush
+    return brush
+}
+
+GetBrushGroupName(brush)
+{
+    global NavWinExe
+
+    categoryId := "MainWindow.DockBrushes.PanelBrushPresets.frameToolSettings.FRAME_" . brush.category
+    for hwnd in WinGetList("ahk_group " . NavWinExe) {
+        try {
+            root := UIA.ElementFromHandle(hwnd)
+            categoryPanel := root.FindFirst({AutomationId: categoryId})
+            if (!categoryPanel)
+                continue
+            brushItem := FindBrushListItem(categoryPanel, brush.name)
+            if (!brushItem)
+                continue
+            groupContainer := brushItem.Parent.Parent
+            groupHeader := groupContainer.FindFirst({Type: "Text"})
+            if (groupHeader)
+                return groupHeader.Name
+        } catch {
+        }
+    }
+    return ""
+}
+
+; =====================================
+; PANEL INTERACTION REFRESH
+; =====================================
+PanelInteractionRefresh()
+{
+    global WaterEl, OpacityEl, LastToolId
+    global SyncAwaitingGesture
+    WaterEl := ""
+    OpacityEl := ""
+    LastToolId := ""
+    SyncAwaitingGesture := false
+
+    hwnd := GetNavWindowHwnd()
+    if (hwnd)
+        RefreshUiAState(hwnd)
+}
+
+IsPointInPaintModesPanel(x, y)
+{
+    panel := FindRebelleElement({
+        AutomationId: "MainWindow.DockTools.PanelBrushes.frame.framePaintModes"
+    })
+    if (panel) {
+        try {
+            for button in panel.FindAll({}) {
+                try {
+                    if (InStr(button.AutomationId,
+                        "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonPaint") != 1
+                        || button.IsOffscreen)
+                        continue
+                    r := button.BoundingRectangle
+                    if (x >= r.l && x <= r.r && y >= r.t && y <= r.b)
+                        return true
+                } catch {
+                }
+            }
+        } catch {
+        }
+    }
+
+    try {
+        element := UIA.ElementFromPoint(x, y)
+        Loop 10 {
+            automationId := element.AutomationId
+            if (InStr(automationId,
+                "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonPaint") = 1)
+                return true
+
+            element := element.Parent
+            if (!element)
+                break
+        }
+    } catch {
+    }
+
+    return false
+}
+
+GetColorDragTarget()
+{
+    global ColorPanelId, MixingPaletteCanvasId
+
+    MouseGetPos &x, &y
+    try {
+        element := UIA.ElementFromPoint(x, y)
+        Loop 12 {
+            if (!element)
+                break
+            if (element.AutomationId = MixingPaletteCanvasId)
+                return "mixingPalette"
+            if (element.AutomationId = ColorPanelId)
+                return "colorPanel"
+            element := element.Parent
+        }
+    } catch {
+    }
+
+    try {
+        hwnd := GetNavWindowHwnd()
+        if (!hwnd)
+            return ""
+        root := UIA.ElementFromHandle(hwnd)
+        canvas := root.FindFirst({AutomationId: MixingPaletteCanvasId})
+        if (canvas && !canvas.IsOffscreen) {
+            rect := canvas.BoundingRectangle
+            if (rect && x >= rect.l && x < rect.r && y >= rect.t && y < rect.b)
+                return "mixingPalette"
+        }
+    } catch {
+    }
+    return ""
+}
+
+; =====================================
+; UIA STATE REFRESH
+; =====================================
+RefreshUiAState(hwnd)
+{
+    global WaterEl, OpacityEl
+    global LastToolId
+
+    toolId := GetCurrentToolId()
+    if (toolId != "" && toolId != LastToolId) {
+        LastToolId := toolId
+        WaterEl := ""
+        OpacityEl := ""
+    }
+
+    if (PropsElementsMissing())
+        EnsurePropsElements()
+
+    EnsureHexElement()
+}
+
+; =====================================
+; CURRENT TOOL DETECTION
+; =====================================
+GetCurrentToolId(hwnd := 0, searchAllWindows := false, knownRoot := "")
+{
+    global NavWinExe, PropsPanelId, PropsWaterSuffix, PropsOpacitySuffix
+    if (!hwnd)
+        hwnd := GetNavWindowHwnd()
+    if (!hwnd)
+        return ""
+
+    panelHwnds := searchAllWindows ? WinGetList("ahk_group " . NavWinExe) : [hwnd]
+    try {
+        for panelHwnd in panelHwnds {
+            try {
+                root := (panelHwnd = hwnd && knownRoot) ? knownRoot : UIA.ElementFromHandle(panelHwnd)
+                panel := root.FindFirst({AutomationId: PropsPanelId})
+                if (!panel)
+                    continue
+
+                for child in panel.FindAll({}) {
+                    if (child.IsOffscreen)
+                        continue
+                    id := GetPropsToolId(child.AutomationId)
+                    if (!id)
+                        continue
+
+                    nameAutomationId := InStr(id, ".PanelControlsCombined_")
+                        ? id . ".framePresetName.labelPresetName"
+                        : id . ".frameToolSettings.labelPresetName"
+                    nameElement := panel.FindFirst({AutomationId: nameAutomationId})
+                    if (nameElement && !nameElement.IsOffscreen && Trim(nameElement.Name) != "")
+                        return id
+
+                    waterSpin := panel.FindFirst({AutomationId: id . PropsWaterSuffix})
+                    opacitySpin := panel.FindFirst({AutomationId: id . PropsOpacitySuffix})
+                    if ((waterSpin && !waterSpin.IsOffscreen) || (opacitySpin && !opacitySpin.IsOffscreen))
+                        return id
+                }
+            } catch {
+            }
+        }
+    } catch {
+    }
+    return ""
+}
+
+; Name of the selected ListItem inside a brush list panel ("" if none). Visible rows first,
+; then rows hidden in a collapsed group.
+GetSelectedListItemName(panel)
+{
+    if (!panel)
+        return ""
+    items := ""
+    try items := panel.FindAll({Type: "ListItem", SelectionItemIsSelected: true})
+    if (!IsObject(items))
+        return ""
+    hiddenName := ""
+    for item in items {
+        try {
+            itemName := Trim(item.Name)
+            if (itemName = "")
+                continue
+            if (!item.IsOffscreen)
+                return itemName
+            if (hiddenName = "")
+                hiddenName := itemName
+        } catch {
+        }
+    }
+    return hiddenName
+}
+
+; Exact (never substring) lookup of a ListItem by brush name inside a panel.
+FindBrushListItem(panel, name)
+{
+    wanted := NormalizeBrushName(name)
+    if (!panel || wanted = "")
+        return ""
+    ; Fast path: UIA name search, accepted only when the name is exactly the wanted one.
+    try {
+        item := panel.FindFirst({Name: name, Type: "ListItem"})
+        if (item && NormalizeBrushName(item.Name) = wanted)
+            return item
+    } catch {
+    }
+    ; A short name can hit a longer one first ("Ink" / "Ink Pen"): scan for the exact match.
+    try {
+        for item in panel.FindAll({Type: "ListItem"}) {
+            try {
+                if (NormalizeBrushName(item.Name) = wanted)
+                    return item
+            } catch {
+            }
+        }
+    } catch {
+    }
+    return ""
+}
+
+; Full name of the brush currently selected, read from the lists only (never from the Properties
+; label). Searches every Rebelle window, so it works with docked and floating panels.
+;   source "list"     : selected item of the category list
+;   source "favorite" : selected item of Favorites (a Sticky brush); favoriteName = its full name,
+;                       and the returned name/key follow the Sticky stored for that Favorites brush
+; Only the periodic read of SyncDotColor uses the cache; every other caller keeps the plain search
+; (script-driven changes are not physical input, so a cached "absent" could be stale for them).
+GetBrushListPanel(panelId, periodic, hwnd := 0, knownRoot := "")
+{
+    if (periodic)
+        return FindBrushListPanelCached(panelId)
+
+    ; Docked panels usually share the Properties window tree; search it before all Rebelle windows.
+    if (knownRoot) {
+        try {
+            panel := knownRoot.FindFirst({AutomationId: panelId})
+            if (panel)
+                return panel
+        } catch {
+        }
+    } else if (hwnd) {
+        try {
+            root := UIA.ElementFromHandle(hwnd)
+            panel := root.FindFirst({AutomationId: panelId})
+            if (panel)
+                return panel
+        } catch {
+        }
+    }
+    return FindBrushCategoryPanel(panelId)
+}
+
+; Same result as FindBrushCategoryPanel, for the periodic brush read only. A found panel is reused
+; while its UIA element is alive (no search of the whole tree each read); a panel found absent is
+; remembered until the next physical input or SyncIdleSafetyMs. Other code keeps the plain search.
+FindBrushListPanelCached(panelId)
+{
+    global BrushListPanelCache, BrushListPanelMissTick, SyncIdleSafetyMs
+
+    if (BrushListPanelCache.Has(panelId)) {
+        panel := BrushListPanelCache[panelId]
+        try {
+            offscreen := panel.IsOffscreen    ; throws when the element no longer exists
+            return panel
+        } catch {
+            BrushListPanelCache.Delete(panelId)
+        }
+    }
+    if (BrushListPanelMissTick.Has(panelId)) {
+        missAge := A_TickCount - BrushListPanelMissTick[panelId]
+        if (missAge < SyncIdleSafetyMs && A_TimeIdlePhysical >= missAge)
+            return ""
+        BrushListPanelMissTick.Delete(panelId)
+    }
+    panel := FindBrushCategoryPanel(panelId)
+    if (panel) {
+        BrushListPanelCache[panelId] := panel
+        return panel
+    }
+    BrushListPanelMissTick[panelId] := A_TickCount
+    return ""
+}
+
+GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
+{
+    global NavWinExe, PropsPanelId, LastToolId, WaterEl, OpacityEl
+
+    if (!hwnd)
+        hwnd := GetNavWindowHwnd()
+    if (!hwnd)
+        return ""
+
+    panelHwnds := searchAllWindows ? WinGetList("ahk_group " . NavWinExe) : [hwnd]
+    for panelHwnd in panelHwnds {
+        try {
+            root := UIA.ElementFromHandle(panelHwnd)
+            toolId := GetCurrentToolId(panelHwnd, false, root)
+            if (!toolId)
+                continue
+
+            if (toolId != LastToolId) {
+                LastToolId := toolId
+                WaterEl := ""
+                OpacityEl := ""
+            }
+
+            panel := root.FindFirst({AutomationId: PropsPanelId})
+            if (!panel)
+                continue
+
+            nameAutomationId := InStr(toolId, ".PanelControlsCombined_")
+                ? toolId . ".framePresetName.labelPresetName"
+                : toolId . ".frameToolSettings.labelPresetName"
+            nameElement := panel.FindFirst({AutomationId: nameAutomationId})
+            if (!nameElement)
+                continue
+
+            if (!RegExMatch(toolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &match))
+                continue
+            category := match[1]
+
+            ; The Properties label is only a "something is displayed" marker and, at most, a
+            ; change detector: it is truncated by Rebelle, so it is never used as an identity.
+            labelToken := ""
+            try labelToken := Trim(nameElement.Name)
+
+            nameSource := ""
+            favoriteName := ""
+            brushName := ResolveSelectedBrushName(category, &nameSource, &favoriteName
+                , periodic, panelHwnd, root)
+            if (brushName = "") {
+                ; No brush list is on screen: keep the identity already known for this very
+                ; brush (same category, same label) instead of reading it from the label.
+                cached := IsObject(CachedBrushInfo) ? CachedBrushInfo : ""
+                if (IsObject(cached) && cached.HasOwnProp("labelToken") && cached.labelToken = labelToken
+                    && labelToken != "" && StrLower(cached.category) = StrLower(category)
+                    && cached.nameSource != "label") {
+                    brushName := cached.name
+                    nameSource := cached.nameSource
+                    if (cached.HasOwnProp("fullName"))
+                        favoriteName := cached.fullName
+                }
+            }
+            if (brushName = "") {
+                ; Last resort (nothing else known): the label. The result is flagged so that no
+                ; Sticky is created or looked up from this truncated name.
+                brushName := labelToken
+                nameSource := "label"
+            }
+            if (brushName = "")
+                continue
+
+            key := StrLower(category . "|" . brushName)
+            info := {category: category, name: brushName, key: key, hwnd: panelHwnd
+                , nameSource: nameSource, labelToken: labelToken}
+            if (favoriteName != "")
+                info.fullName := favoriteName
+            return info
+        } catch {
+            continue
+        }
+    }
+    return ""
+}
+
+; =====================================================================
+; Properties and color: water / opacity / HEX read and write
+; =====================================================================
+
+CaptureStickyBrushValues(brush, &water, &opacity)
+{
+    global WaterEl, OpacityEl, LastToolId, LastWaterValue, LastOpacityValue
+
+    SetPropsElementsForCategory(brush.category)
+    suffix := "_" . brush.category
+    if (!OpacityEl || SubStr(LastToolId, -StrLen(suffix)) != suffix)
+        return false
+    ; brush without a Water field (pencil...): only color and opacity count, water = 0
+    noWater := !WaterEl && CategoryHasNoWater(brush.category)
+    if (!WaterEl && !noWater)
+        return false
+
+    try {
+        waterValue := noWater ? 0 : WaterEl.Value
+        opacityValue := OpacityEl.Value
+    } catch {
+        return false
+    }
+    if (!IsNumber(waterValue) || !IsNumber(opacityValue))
+        return false
+
+    water := noWater ? 0 : Max(0, Min(100, Integer(waterValue)))
+    opacity := Max(0, Min(100, Integer(opacityValue)))
+    if (!noWater)
+        LastWaterValue := water
+    LastOpacityValue := opacity
+    return true
+}
+
+SetPropsElementsForCategory(category)
+{
+    global WaterEl, OpacityEl, LastToolId, PropsElCache, CategorySwitched
+
+    if (!CategorySwitched && PropsElCache.Has(category)) {
+        cached := PropsElCache[category]
+        if ((cached.water ? IsUiaElementAlive(cached.water) : CategoryHasNoWater(category))
+            && IsUiaElementAlive(cached.opacity)) {
+            WaterEl := cached.water
+            OpacityEl := cached.opacity
+            LastToolId := cached.toolId
+            return
+        }
+    }
+    SafeMapDelete(PropsElCache, category)
+
+    suffix := "_" . category
+    Loop 20 {
+        WaterEl := ""
+        OpacityEl := ""
+        if (EnsurePropsElements() && OpacityEl
+            && SubStr(LastToolId, -StrLen(suffix)) = suffix
+            && (WaterEl || CategoryHasNoWater(category))) {
+            PropsElCache[category] := {water: WaterEl, opacity: OpacityEl, toolId: LastToolId}
+            return
+        }
+        Sleep 50
+    }
+    EnsurePropsElements()
+}
+
+ApplyGlobalColor(color)
+{
+    global HexEl, PureColor, GlobalWater, GlobalOpacity
+
+    if (!RegExMatch(color, "i)^[0-9a-f]{6}$")) {
+        ShowOSD("Global color is unavailable.", 2500)
+        return false
+    }
+    EnsureHexElement()
+    if (!HexEl) {
+        ShowOSD("Global color not applied: HEX field unavailable.", 3000)
+        return false
+    }
+    try {
+        HexEl.Value := color
+    } catch as err {
+        HexEl := ""
+        ShowOSD("Global color not applied: " . err.Message, 3500)
+        return false
+    }
+    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
+        ShowOSD("Global color update could not be confirmed.", 3000)
+        return false
+    }
+    PureColor := color
+    EnsurePropsElements()
+    WriteBrushValues(GlobalWater, GlobalOpacity, false)
+    return true
+}
+
+; =====================================
+; WATER / OPACITY SPINBOXES
+; =====================================
+EnsurePropsElements()
+{
+    global WaterEl, OpacityEl
+    global PropsPanelId, PropsWaterSuffix, PropsOpacitySuffix
+    global LastToolId, NavWinExe
+
+    WaterEl := ""
+    OpacityEl := ""
+    for hwnd in WinGetList("ahk_group " . NavWinExe) {
+        try {
+            root := UIA.ElementFromHandle(hwnd)
+            panel := root.FindFirst({AutomationId: PropsPanelId})
+            if (!panel)
+                continue
+
+            for child in panel.FindAll({}) {
+                if (child.IsOffscreen)
+                    continue
+                toolId := GetPropsToolId(child.AutomationId)
+                if (!toolId)
+                    continue
+
+                waterSpin := ""
+                opacitySpin := ""
+                try waterSpin := panel.FindFirst({AutomationId: toolId . PropsWaterSuffix})
+                try opacitySpin := panel.FindFirst({AutomationId: toolId . PropsOpacitySuffix})
+                if (waterSpin && waterSpin.IsOffscreen)
+                    waterSpin := ""
+                if (opacitySpin && opacitySpin.IsOffscreen)
+                    opacitySpin := ""
+                ; Hidden controls can remain in UIA after switching to an opacity-only brush.
+                waterExists := waterSpin ? true : false
+                waterEdit := waterSpin ? waterSpin.FindFirst({Type: "Edit"}) : ""
+                opacityEdit := opacitySpin ? opacitySpin.FindFirst({Type: "Edit"}) : ""
+                if (!waterEdit && !opacityEdit)
+                    continue
+
+                LastToolId := toolId
+                WaterEl := waterEdit
+                OpacityEl := opacityEdit
+                NoteToolWaterScan(toolId, waterExists, opacityEdit ? true : false)
+                return true
+            }
+        }
+        catch {
+        }
+    }
+    return false
+}
+
+; Both fields are needed, except for a tool known to have no Water field: its opacity field
+; alone is enough (no useless rescan every second).
+PropsElementsMissing()
+{
+    global WaterEl, OpacityEl
+
+    return !OpacityEl || (!WaterEl && !CurrentToolHasNoWater())
+}
+
+ApplyStickyColor(brush, color)
+{
+    global HexEl, PureColor
+
+    EnsureHexElement()
+    if (!HexEl) {
+        ShowOSD("Sticky color not applied: HEX field unavailable.", 3000)
+        return false
+    }
+
+    try {
+        currentValue := HexEl.Value
+    } catch as err {
+        HexEl := ""
+        ShowOSD("Sticky color not applied: cannot read HEX field.`n" . err.Message, 3500)
+        return false
+    }
+
+    if (currentValue && RegExMatch(currentValue, "i)#?([0-9a-f]{6})\b", &match)
+        && StrUpper(match[1]) = color) {
+        PureColor := color
+        return true
+    }
+
+    try {
+        HexEl.Value := color
+    } catch as err {
+        ShowOSD("Sticky color not applied to " . brush.name . ".`n" . err.Message, 3500)
+        return false
+    }
+
+    actualColor := ""
+    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
+        ShowOSD("HEX update could not be confirmed for " . brush.name
+            . ". Expected #" . color . (actualColor != "" ? ", read #" . actualColor : ""), 3500)
+        return false
+    }
+
+    return true
+}
+
+ApplyReturnGlobalColor(brush, color)
+{
+    global HexEl
+
+    EnsureHexElement()
+    if (!HexEl) {
+        ShowOSD("Global HEX not restored: HEX field unavailable.", 3000)
+        return false
+    }
+
+    try {
+        HexEl.Value := color
+    } catch as err {
+        ShowOSD("Global HEX not restored after " . brush.name . ".`n" . err.Message, 3500)
+        return false
+    }
+
+    actualColor := ""
+    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
+        ShowOSD("Global HEX restore could not be confirmed after " . brush.name
+            . ". Expected #" . color . (actualColor != "" ? ", read #" . actualColor : ""), 3500)
+        return false
+    }
+
+    return true
+}
+
+; Returns true when every value that could be written was written. With silent := true a
+; failure is not shown (the caller retries). On failure the cached property fields are
+; dropped, so the next lookup finds the current ones (panel floating <-> docked).
+WriteBrushValues(water, opacity, refresh := true, silent := false)
+{
+    global WaterEl, OpacityEl, LastWaterValue, LastOpacityValue, PropsElCache
+
+    ; water 0 = not applicable (brush without Water field): never written, never cached
+    if (water > 0)
+        LastWaterValue := Max(0, Min(100, Integer(water)))
+    LastOpacityValue := Max(0, Min(100, Integer(opacity)))
+    if (refresh)
+        EnsurePropsElements()
+
+    ok := true
+    if (WaterEl && water > 0) {
+        try {
+            WaterEl.Value := String(LastWaterValue)
+        } catch as err {
+            ok := false
+            if (!silent)
+                ShowOSD("Could not set Water value: " . err.Message, 3500)
+            WaterEl := ""
+            PropsElCache := Map()
+        }
+    }
+    if (OpacityEl) {
+        try {
+            OpacityEl.Value := String(LastOpacityValue)
+        } catch as err {
+            ok := false
+            if (!silent)
+                ShowOSD("Could not set Opacity value: " . err.Message, 3500)
+            OpacityEl := ""
+            PropsElCache := Map()
+        }
+    }
+    return ok
+}
+
+ReadHexColorFast()
+{
+    global HexEl, PureColor
+    if (!HexEl)
+        return PureColor
+
+    val := ""
+    try val := HexEl.Value
+    catch {
+        try val := HexEl.Name
+        catch {
+            HexEl := ""
+            return PureColor
+        }
+    }
+
+    if (val && RegExMatch(val, "i)#?([0-9a-f]{6})\b", &m))
+        PureColor := m[1]
+
+    return PureColor
+}
+
+TryReadCurrentHex(&color)
+{
+    global HexEl, PureColor
+
+    color := ""
+    EnsureHexElement()
+    if (!HexEl)
+        return false
+
+    value := ""
+    try value := HexEl.Value
+    catch {
+        try value := HexEl.Name
+        catch {
+            HexEl := ""
+            return false
+        }
+    }
+
+    if (!value || !RegExMatch(value, "i)#?([0-9a-f]{6})\b", &match))
+        return false
+
+    color := StrUpper(match[1])
+    PureColor := color
+    return true
+}
+
+ReadOpacity()
+{
+    global OpacityEl, LastOpacityValue
+    opacity := LastOpacityValue
+    if (OpacityEl) {
+        try {
+            val := OpacityEl.Value
+            if IsNumber(val)
+                opacity := Integer(val)
+        } catch {
+            OpacityEl := ""
+        }
+    }
+    LastOpacityValue := Max(0, Min(100, opacity))
+    return LastOpacityValue
+}
+
+; Opacity of the brush currently selected, read on the brush itself (never the cached value):
+; sticky, plain brush, or the brush just after a click on Global.
+; The cached field is cleared at every click and, after a tool change, can belong to a hidden
+; panel: it must be on screen, otherwise it is looked up again (at most once per second, the
+; lookup is slow when the panels are docked).
+; Returns -1 when the opacity cannot be read: the banner is then not shown rather than
+; showing a stale value.
+ReadBrushOpacityFresh()
+{
+    global OpacityEl, LastOpacityValue
+    static lastLookup := 0
+
+    if (!IsUiaElementAlive(OpacityEl)) {
+        if (A_TickCount - lastLookup < 1000)
+            return -1
+        lastLookup := A_TickCount
+        if (!EnsurePropsElements() || !IsUiaElementAlive(OpacityEl))
+            return -1
+    }
+    try {
+        val := OpacityEl.Value
+        if IsNumber(val) {
+            LastOpacityValue := Max(0, Min(100, Integer(val)))
+            return LastOpacityValue
+        }
+    } catch {
+        OpacityEl := ""
+    }
+    return -1
+}
+
+ReadWater()
+{
+    global WaterEl, LastWaterValue
+
+    ; no Water field on this tool: 0 = not applicable (the cached value is left alone)
+    if (!WaterEl && CurrentToolHasNoWater())
+        return 0
+    water := LastWaterValue
+    if (WaterEl) {
+        try {
+            val := WaterEl.Value
+            if IsNumber(val)
+                water := Integer(val)
+        } catch {
+            WaterEl := ""
+        }
+    }
+    LastWaterValue := Max(0, Min(100, water))
+    return LastWaterValue
+}
+
+EnsureHexElement()
+{
+    global HexEl, ColorHexId
+    if (HexEl) {
+        try {
+            _ := HexEl.Name
+            return
+        } catch {
+            HexEl := ""
+        }
+    }
+
+    try {
+        hwnd := GetNavWindowHwnd()
+        if (!hwnd)
+            return
+        root := UIA.ElementFromHandle(hwnd)
+        elHex := root.FindFirst({AutomationId: ColorHexId})
+        if (elHex)
+            HexEl := elHex
+    } catch {
+        HexEl := ""
+    }
+}
+
+; =====================================================================
+; Rebelle window
+; =====================================================================
+
+GetRebelleWindowSig()
+{
+    global NavWinExe
+
+    sig := ""
+    for hwnd in WinGetList("ahk_group " . NavWinExe)
+        sig .= hwnd . ","
+    return sig
+}
+
+FindRebelleElement(condition)
+{
+    global NavWinExe
+
+    for hwnd in WinGetList("ahk_group " . NavWinExe) {
+        try {
+            root := UIA.ElementFromHandle(hwnd)
+            element := root.FindFirst(condition)
+            if (element)
+                return element
+        } catch {
+        }
+    }
+    return ""
+}
+
+GetMainNavWindowHwnd()
+{
+    global NavWinExe
+
+    bestHwnd := 0
+    bestArea := 0
+    for hwnd in WinGetList("ahk_group " . NavWinExe) {
+        if (!DllCall("IsWindowVisible", "Ptr", hwnd, "Int")
+            || DllCall("GetWindow", "Ptr", hwnd, "UInt", 4, "Ptr")
+            || WinGetMinMax("ahk_id " . hwnd) = -1)
+            continue
+
+        try {
+            WinGetPos(, , &width, &height, "ahk_id " . hwnd)
+        } catch {
+            continue
+        }
+        area := width * height
+        if (area > bestArea) {
+            bestArea := area
+            bestHwnd := hwnd
+        }
+    }
+    return bestHwnd
+}
+
+GetNavWindowHwnd()
+{
+    global NavWinExe
+    hwnd := WinActive("ahk_group " . NavWinExe)
+    return hwnd ? hwnd : WinExist("ahk_group " . NavWinExe)
+}
+
+; ---- More Rebelle state (moved with the functions that use it) -------------------------------
+; Brush categories without a Water field (pencils...): learned once per category from the
+; Properties panel. Value 0 = "water not applicable" for those brushes.
+global CategoryHasWater := Map()           ; category -> true / false (absent = not learned yet)
+global CategoryWaterAbsentScans := Map()   ; category -> consecutive scans without water field
+global BrushListPrevL := "", BrushListPrevF := "", BrushListLastSource := "favorite"
+global CategoryShortcuts := Map("watercolor", "+w", "ink", "+i", "favorite", "+b")
+
+; =====================================================================
+; UIA primitives (element alive, wait, action without mouse, selected state)
+; =====================================================================
+
+IsUiaElementAlive(el)
+{
+    if (!el)
+        return false
+    try {
+        return !el.IsOffscreen
+    } catch {
+        return false
+    }
+}
+
+WaitUiaElementSettled(el, timeoutMs := 500)
+{
+    start := A_TickCount
+    prev := ""
+    Loop {
+        cur := ""
+        try {
+            if (!el.IsOffscreen) {
+                r := el.BoundingRectangle
+                if (r.r > r.l && r.b > r.t)
+                    cur := r.l . "," . r.t . "," . r.r . "," . r.b
+            }
+        }
+        if (cur != "" && cur = prev)
+            return true
+        prev := cur
+        if (A_TickCount - start >= timeoutMs)
+            return false
+        Sleep 40
+    }
+}
+
+IsBrushSelected(el)
+{
+    try {
+        return el.SelectionItemPattern.IsSelected
+    } catch {
+        return false
+    }
+}
+
+WaitBrushSelected(el, timeoutMs)
+{
+    start := A_TickCount
+    Loop {
+        if (IsBrushSelected(el))
+            return true
+        if (A_TickCount - start >= timeoutMs)
+            return false
+        Sleep 15
+    }
+}
+
+PerformUiaActionWithoutMouse(el, actionDescription)
+{
+    if (!el.Click())
+        throw Error("UI Automation could not " . actionDescription . " without mouse input.")
+}
+
+; =====================================================================
+; Brush categories: panel and button ids, panel lookup, visibility, shortcut switch
+; =====================================================================
+
+GetStickyPickerCategoryLabel(category)
+{
+    ; AQUARELLE_PAINT_WATERCOLOR -> "Watercolor", AQUARELLE_PAINT_EXPRESS_OIL -> "ExpressOil" (all the words
+    ; after PAINT_, so that it stays different from "Oil"). Any other id: its last word.
+    if RegExMatch(category, "i)(?:^|_)PAINT_(.+)$", &match) {
+        label := ""
+        for word in StrSplit(match[1], "_")
+            label .= StrUpper(SubStr(word, 1, 1)) . StrLower(SubStr(word, 2))
+        return label
+    }
+    parts := StrSplit(category, "_")
+    label := parts[parts.Length]
+    return StrUpper(SubStr(label, 1, 1)) . StrLower(SubStr(label, 2))
+}
+
+ActivateFavoriteBrushCategory()
+{
+    if (!IsTextFieldFocused()) {
+        Send "+b"
+        Sleep 40
+        return true
+    }
+
+    favoriteButton := FindRebelleElement({
+        AutomationId: "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonFavorite"
+    })
+    if (!favoriteButton)
+        return false
+    return favoriteButton.Click()
+}
+
+EnsureBrushCategoryVisible(category, &categoryPanel)
+{
+    categoryId := GetBrushCategoryPanelId(category)
+    categoryPanel := FindBrushCategoryPanel(categoryId)
+    if (categoryPanel && IsUiaElementAlive(categoryPanel))
+        return true
+
+    if (TrySwitchCategoryByShortcut(category, categoryId, &categoryPanel))
+        return true
+
+    buttonId := GetBrushCategoryButtonId(category)
+    if (buttonId = "")
+        return false
+    categoryButton := FindRebelleElement({AutomationId: buttonId})
+    if (!categoryButton)
+        return false
+    categoryButton.Click()
+
+    Loop 60 {
+        categoryPanel := FindBrushCategoryPanel(categoryId)
+        if (categoryPanel && IsUiaElementAlive(categoryPanel))
+            return true
+        Sleep 30
+    }
+    return false
+}
+
+GetBrushCategoryPanelId(category)
+{
+    return "MainWindow.DockBrushes.PanelBrushPresets.frameToolSettings.FRAME_" . category
+}
+
+TrySwitchCategoryByShortcut(category, categoryId, &panel)
+{
+    global CategoryShortcuts
+
+    panel := ""
+    label := StrLower(GetStickyPickerCategoryLabel(category))
+    if (!CategoryShortcuts.Has(label))
+        return false
+    if (IsTextFieldFocused())
+        return false
+
+    Send CategoryShortcuts[label]
+    start := A_TickCount
+    while (A_TickCount - start < 800) {
+        found := FindBrushCategoryPanel(categoryId)
+        if (found && IsUiaElementAlive(found)) {
+            panel := found
+            return true
+        }
+        Sleep 20
+    }
+    return false
+}
+
+FindBrushCategoryPanel(categoryId)
+{
+    return FindRebelleElement({AutomationId: categoryId})
+}
+
+GetBrushCategoryButtonId(category)
+{
+    if (!RegExMatch(category, "(?:^|_)PAINT_(.+)$", &match))
+        return ""
+
+    buttonSuffix := ""
+    for word in StrSplit(match[1], "_")
+        buttonSuffix .= StrUpper(SubStr(word, 1, 1)) . StrLower(SubStr(word, 2))
+    return "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonPaint" . buttonSuffix
+}
+
+; =====================================================================
+; Favorites groups and brush items: open, select, wait for a new favorite
+; =====================================================================
+
+SelectFavoriteGroup(header)
+{
+    ; Clicking the group NAME selects it as the paste target (no open/close toggle)
+    header.Click("left", 1, "", "", false, 0)
+}
+
+WaitForNewFavorite(categoryId, before, timeoutMs, &after, &header, panel := "")
+{
+    after := before
+
+    ; FAST PATH – the new preset collage always lands at the FIRST slot
+    ; of the Sticky group. After a short pause we ask Rebelle once whether
+    ; the current list already contains the new name. If it does, we return
+    ; it immediately instead of waiting up to 800 ms polling.
+    if (IsFavoriteStickyHeaderValid(header)) {
+        pollStart := A_TickCount
+        while (A_TickCount - pollStart < 400) {
+            Sleep 15
+            names := GetFavoriteGroupBrushNames(header)
+            newName := FavoritesNewName(before, names)
+            if (newName != "") {
+                after := names
+                return newName
+            }
+        }
+    }
+
+    ; Fallback: keep the original polling loop (check every 15 ms).
+    start := A_TickCount
+    while (A_TickCount - start < timeoutMs) {
+        Sleep 15
+        if (!IsFavoriteStickyHeaderValid(header)) {
+            box := GetFavoritesBox(categoryId, panel)
+            header := box ? FindFavoriteGroupHeader(box) : ""
+        }
+        if (!header)
+            continue
+        after := GetFavoriteGroupBrushNames(header)
+        if (after.Length > before.Length)
+            return FavoritesNewName(before, after)
+    }
+    return ""
+}
+
+SelectFavoriteBrush(name, panel := "")
+{
+    global FavoritesTargetGroup
+
+    ; Same info shape as a sticky brush, with FAVORITE as category
+    ; The brush was just added to / found in the Sticky group: no need to look its group up.
+    group := FavoritesTargetGroup
+    info := {category: "FAVORITE", name: name, group: group}
+    key := StrLower("FAVORITE|" . name)
+    try {
+        SelectBrush(info, key, true, panel)
+        return "selected"
+    } catch as err {
+        return "NOT selected : " . err.Message
+    }
+}
+
+GetFavoriteGroupBrushItem(brushName, &status, &headerOut, cacheGroupItems := false)
+{
+    status := "unknown"
+    headerOut := ""
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    if (!EnsureBrushCategoryVisible("FAVORITE", &panel) || !EnsureFavoriteTabSelected())
+        return ""
+
+    box := ""
+    try box := GetFavoritesBox(categoryId)
+    catch
+        return ""
+    if (!box)
+        return ""
+    header := FindFavoriteGroupHeader(box)
+    if (!header) {
+        status := "missing"
+        return ""
+    }
+
+    item := FindFavoriteGroupBrushItemInList(header, brushName, &status, cacheGroupItems)
+    if (status = "found")
+        headerOut := header
+    return item
+}
+
+FavoritesHasBrush(names, brushName)
+{
+    wanted := NormalizeBrushName(brushName)
+    for name in names {
+        if (NormalizeBrushName(name) = wanted)
+            return true
+    }
+    return false
+}
+
+FavoritesNewName(before, after)
+{
+    counts := Map()
+    for name in before
+        counts[name] := counts.Has(name) ? counts[name] + 1 : 1
+    for name in after {
+        if (counts.Has(name) && counts[name] > 0)
+            counts[name] -= 1
+        else
+            return name
+    }
+    return ""
+}
+
+; Opens Sticky only when its list has no visible height.
+EnsureFavoriteGroupOpen(header)
+{
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
+    state := GetFavoriteGroupOpenStateByHeight(header)
+    if (state = 1)
+        return 1
+
+    start := A_TickCount
+    freshHeader := ""
+    state := -1
+    while (A_TickCount - start < 300) {
+        box := GetFavoritesBox(categoryId)
+        freshHeader := box ? FindFavoriteGroupHeader(box) : ""
+        state := freshHeader ? GetFavoriteGroupOpenStateByHeight(freshHeader) : -1
+        if (state = 1)
+            return 1
+        if (state = 0)
+            break
+        Sleep 25
+    }
+    if (state != 0)
+        throw Error("Could not confirm the Sticky group is closed.")
+
+    ToggleFavoriteGroup(freshHeader)
+    start := A_TickCount
+    while (A_TickCount - start < 700) {
+        box := GetFavoritesBox(categoryId)
+        freshHeader := box ? FindFavoriteGroupHeader(box) : ""
+        if (freshHeader && GetFavoriteGroupOpenStateByHeight(freshHeader) = 1)
+            return 2
+        Sleep 25
+    }
+    throw Error("Favorites Sticky group did not open.")
+}
+
+SelectStickyBrushItem(item, timeoutMs)
+{
+    if (IsPhysicalLButtonDown())
+        throw Error("Refusing to select a brush while the mouse button is down.")
+    item.Click("left", 1, "", "", false, 0)
+    return WaitBrushSelected(item, timeoutMs)
+}
+
+SelectBrushItem(brush, activateWithMouse, timeoutMs)
+{
+    if (activateWithMouse)
+        brush.Click("left", 1, "", "", false, 0)
+    else
+        PerformUiaActionWithoutMouse(brush, "select brush")
+    return WaitBrushSelected(brush, timeoutMs)
+}
+
+; =====================================================================
+; Selected brush name, and what Rebelle tools have no Water field
+; =====================================================================
+
+GetFullBrushName(info)
+{
+    ; Never completes a truncated Properties label: the full name comes from the lists.
+    if (info.HasOwnProp("fullName") && info.fullName != "")
+        return info.fullName
+    if (info.HasOwnProp("nameSource") && info.nameSource = "label") {
+        src := "", favName := ""
+        name := ResolveSelectedBrushName(info.category, &src, &favName)
+        return favName != "" ? favName : name
+    }
+    return info.name
+}
+
+ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hwnd := 0, knownRoot := "")
+{
+    global BrushListPrevL, BrushListPrevF, BrushListLastSource
+
+    source := ""
+    favoriteName := ""
+
+    lname := "", lvis := false, fname := ""
+    try {
+        lpanel := GetBrushListPanel(GetBrushCategoryPanelId(category), periodic, hwnd, knownRoot)
+        lname := GetSelectedListItemName(lpanel)
+        lvis := (lname != "") && !lpanel.IsOffscreen
+    } catch {
+    }
+    try {
+        ; Favorites keeps its selection while another category is shown: only a visible panel counts.
+        fpanel := GetBrushListPanel(GetBrushCategoryPanelId("FAVORITE"), periodic, hwnd, knownRoot)
+        if (fpanel && !fpanel.IsOffscreen)
+            fname := GetSelectedListItemName(fpanel)
+    } catch {
+    }
+
+    ; A brush and its Favorites copy have the same name: which list holds the selection decides
+    ; whether it is the original brush (no Sticky) or a Sticky's copy.
+    pick := ""
+    if (lname != "" && fname = "")
+        pick := "list"
+    else if (fname != "" && lname = "")
+        pick := "favorite"
+    else if (lname != "" && fname != "") {
+        if (!lvis)
+            pick := "favorite"       ; category list hidden, Favorites visible
+        else {
+            ; both visible: the one whose selection just changed is the current one
+            lchanged := (lname != BrushListPrevL), fchanged := (fname != BrushListPrevF)
+            pick := (lchanged != fchanged) ? (lchanged ? "list" : "favorite") : BrushListLastSource
+        }
+    }
+    BrushListPrevL := lname, BrushListPrevF := fname
+    if (pick = "")
+        return ""
+    BrushListLastSource := pick
+    source := pick
+    if (pick = "list")
+        return lname
+    favoriteName := fname
+    stored := FindStickyIdentityByFavoriteName(category, fname)
+    return IsObject(stored) ? stored.name : fname
+}
+
+; Learns which brush categories have no Water field. A category is marked "no water" only
+; after two consecutive scans of its on-screen panel found the opacity field but no water
+; field at all; once a water field has been seen, the category is never downgraded.
+NoteToolWaterScan(toolId, waterExists, opacityFound)
+{
+    global CategoryHasWater, CategoryWaterAbsentScans
+
+    if (!RegExMatch(toolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &m))
+        return
+    category := m[1]
+    if (waterExists) {
+        CategoryHasWater[category] := true
+        CategoryWaterAbsentScans[category] := 0
+        return
+    }
+    if (!opacityFound)
+        return
+    if (CategoryHasWater.Has(category) && CategoryHasWater[category])
+        return
+    scans := (CategoryWaterAbsentScans.Has(category) ? CategoryWaterAbsentScans[category] : 0) + 1
+    CategoryWaterAbsentScans[category] := scans
+    if (scans >= 2)
+        CategoryHasWater[category] := false
+}
+
+CategoryHasNoWater(category)
+{
+    global CategoryHasWater
+
+    return CategoryHasWater.Has(category) && !CategoryHasWater[category]
+}
+
+CurrentToolHasNoWater()
+{
+    global LastToolId
+
+    if (RegExMatch(LastToolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &m))
+        return CategoryHasNoWater(m[1])
+    return false
+}
+
+GetPropsToolId(automationId)
+{
+    if (!automationId || !RegExMatch(automationId,
+        "^(.*\.PanelControls(?:Combined|Horizontal|Vertical)_[^.]+)", &match))
+        return ""
+    return match[1]
+}

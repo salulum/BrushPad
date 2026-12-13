@@ -48,6 +48,52 @@ GetStickyCategoryInitial(category)
     return (text = "") ? "" : StrUpper(SubStr(text, 1, 1))
 }
 
+; Width of a category label (bold 9 pt Segoe UI at the current UI scale, plus the two rounded ends),
+; measured with GDI. Cached per text and scale.
+MeasureStickyCategoryLabelWidth(text)
+{
+    global UiScalePercent
+    static widthCache := Map()
+    cacheKey := text . "|" . UiScalePercent
+    if (widthCache.Has(cacheKey))
+        return widthCache[cacheKey]
+
+    screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
+    if (!screenDC)
+        throw Error("Could not measure the Sticky category label.")
+
+    font := 0
+    oldFont := 0
+    try {
+        dpiY := DllCall("gdi32\GetDeviceCaps", "Ptr", screenDC, "Int", 90, "Int")
+        if (dpiY <= 0)
+            throw Error("Could not read the display DPI for Sticky category labels.")
+        fontHeight := -DllCall("Kernel32\MulDiv", "Int", UiFont(9), "Int", dpiY, "Int", 72, "Int")
+        font := DllCall("gdi32\CreateFontW", "Int", fontHeight, "Int", 0, "Int", 0, "Int", 0
+            , "Int", 700, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 1, "UInt", 0
+            , "UInt", 0, "UInt", 5, "UInt", 0, "Str", "Segoe UI", "Ptr")
+        if (!font)
+            throw Error("Could not create the Sticky category label font.")
+        oldFont := DllCall("gdi32\SelectObject", "Ptr", screenDC, "Ptr", font, "Ptr")
+        if (!oldFont)
+            throw Error("Could not select the Sticky category label font.")
+
+        size := Buffer(8, 0)
+        if (!DllCall("gdi32\GetTextExtentPoint32W", "Ptr", screenDC, "Str", text
+            , "Int", StrLen(text), "Ptr", size, "Int"))
+            throw Error("Could not measure the Sticky category label text.")
+        width := Max(UiS(36), NumGet(size, 0, "Int") + UiS(20))     ; + the two rounded ends
+        widthCache[cacheKey] := width
+        return width
+    } finally {
+        if (oldFont)
+            DllCall("gdi32\SelectObject", "Ptr", screenDC, "Ptr", oldFont, "Ptr")
+        if (font)
+            DllCall("gdi32\DeleteObject", "Ptr", font, "Int")
+        DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDC, "Int")
+    }
+}
+
 ; Draws the label (only if something changed) and puts it at x, y on the screen.
 ;   vertical  : vertical capsule; the text (an initial) sits in its top square.
 ;   bold      : bold text (categories).

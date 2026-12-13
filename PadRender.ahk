@@ -2,6 +2,7 @@
 ; PadRender.ahk  -  GDI+ rendering of the water/opacity pads (Big and Mini)
 ; Included by the main script (#Include). Do not run it on its own.
 ;   - GDI+ start/stop, SVG "DropLevel" relief (img\DropLevel.svg)
+;   - pad surface lifecycle (CreateBigStickySurface / DestroyBigStickySurface)
 ;   - pad drawing (RenderPadSurfaceGdip) and the Big / Mini wrappers
 ;   - pad shape (CoinsArrondisA.svg): rounded outline, 1 px light outline and drop shadow
 ; No UIA / Rebelle access here: only drawing.
@@ -12,6 +13,20 @@
 
 global DropLevelSvgFile := A_ScriptDir . "\img\DropLevel.svg"
 global PadGdipToken := 0
+; Zones of a Sticky pad (percent of the pad width): origin | result | influence.
+global PadOriginPct := 35               ; the borders never move: origin 0-35, result 35-70, influence 70-100
+global PadResultEndPct := 70            ; (no influence yet: the result extends from 35 to 100)
+
+; Zone of a Sticky pad at a horizontal position (percent of the pad width): "origin", "result" or "influence".
+; Without an influence the result extends to the right edge.
+PadZoneAt(pct, hasInfluence)
+{
+    if (pct < PadOriginPct)
+        return "origin"
+    if (!hasInfluence || pct < PadResultEndPct)
+        return "result"
+    return "influence"
+}
 global DropLevelSvgData := ""
 global DropLevelSvgPaths := Map()
 
@@ -817,8 +832,8 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
         }
 
         if (paletteLayout) {
-            originEnd := Round(size * 0.425)
-            resultEnd := influenceTint != "" ? Round(size * 0.85) : size - border
+            originEnd := Round(size * PadOriginPct / 100)
+            resultEnd := influenceTint != "" ? Round(size * PadResultEndPct / 100) : size - border
         } else {
             originEnd := size // 2
             resultEnd := originEnd
@@ -902,6 +917,56 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
             DllCall("gdiplus\GdipDisposeImage", "Ptr", bitmap, "UInt")
     }
     return true
+}
+
+; ---- Big / Mini pad surface: lifecycle -------------------------------------------------------
+; A surface = one layered window + its 32-bit alpha bitmap (DIB section) + memory DC.
+; Create builds it (and renders it once), Destroy releases every handle.
+CreateBigStickySurface(key, tint, x, y, size)
+{
+    ; x, y, size describe the PAD. Its window is larger by `margin` pixels on every side (room for
+    ; the drop shadow, see PadRender.ahk): surface.x / surface.y / surface.size stay those of the
+    ; pad, so every position and mouse calculation of the script is unchanged.
+    margin := PadShadowMargin(size)
+    win := size + 2 * margin
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
+    g.MarginX := 0, g.MarginY := 0
+    g.Show(Format("Hide x{} y{} w{} h{}", x - margin, y - margin, win, win))
+    bmi := Buffer(40, 0)
+    NumPut("UInt", 40, bmi, 0), NumPut("Int", win, bmi, 4)
+    NumPut("Int", -win, bmi, 8), NumPut("UShort", 1, bmi, 12)
+    NumPut("UShort", 32, bmi, 14), NumPut("UInt", 0, bmi, 16)
+    NumPut("UInt", win * win * 4, bmi, 20)
+    screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
+    bits := 0
+    try {
+        bitmap := DllCall("gdi32\CreateDIBSection", "Ptr", screenDC, "Ptr", bmi
+            , "UInt", 0, "Ptr*", &bits, "Ptr", 0, "UInt", 0, "Ptr")
+    } finally DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDC)
+    if !bitmap {
+        g.Destroy()
+        throw Error("Could not create Big Sticky alpha bitmap.")
+    }
+    dc := DllCall("gdi32\CreateCompatibleDC", "Ptr", 0, "Ptr")
+    oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
+    surface := {key: key, tint: "", gui: g, hwnd: g.Hwnd, dc: dc, bitmap: bitmap
+        , oldBitmap: oldBitmap, bits: bits, x: x, y: y, size: size, margin: margin, win: win}
+    if !RenderBigStickySurface(surface, tint) {
+        DestroyBigStickySurface(surface)
+        throw Error("Could not render Big Sticky alpha bitmap.")
+    }
+    return surface
+}
+
+DestroyBigStickySurface(surface)
+{
+    try surface.gui.Hide()
+    try surface.gui.Destroy()
+    if (surface.HasOwnProp("hwnd") && DllCall("user32\IsWindow", "Ptr", surface.hwnd, "Int"))
+        DllCall("user32\DestroyWindow", "Ptr", surface.hwnd, "Int")
+    try DllCall("gdi32\SelectObject", "Ptr", surface.dc, "Ptr", surface.oldBitmap)
+    try DllCall("gdi32\DeleteObject", "Ptr", surface.bitmap)
+    try DllCall("gdi32\DeleteDC", "Ptr", surface.dc)
 }
 
 RenderBigStickySurface(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)

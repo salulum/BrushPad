@@ -77,6 +77,8 @@
 #Include %A_ScriptDir%\DotWindow.ahk   ; color dot window
 #Include %A_ScriptDir%\LabelWindow.ahk ; labels: capsule, 1 px outline and text
 #Include %A_ScriptDir%\SpectralMix.ahk  ; realistic (paint-like) color mixing for the influence
+#Include %A_ScriptDir%\ColorUtils.ahk   ; pure color helpers (hex, blend with white, influence mix)
+#Include %A_ScriptDir%\RebelleHost.ahk   ; everything that talks to Rebelle (UIA): brush, Favorites, water / opacity / HEX
 
 SetWorkingDir A_ScriptDir
 CoordMode "Mouse", "Screen"
@@ -85,7 +87,6 @@ CoordMode "ToolTip", "Screen"
 
 KeyHistory 0
 ListLines 0
-
 
 
 ; ==============
@@ -110,11 +111,6 @@ global NavWinExe := "RebelleGroup"
 GroupAdd NavWinExe, "ahk_exe Rebelle 8.exe"
 GroupAdd NavWinExe, "ahk_exe Rebelle 7.exe"
 
-global PropsPanelId := "MainWindow.DockProperties.PanelControls"
-global PropsWaterSuffix := ".frameToolSettings.spinboxWater"
-global PropsOpacitySuffix := ".frameToolSettings.spinboxOpacity"
-global ColorPanelId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet"
-global MixingPaletteCanvasId := "MainWindow.DockPaleteMixer.PanelColorMixingPalette.ImageWidget"
 
 ; Mini mode: water/opacity pad. It replaces the "XY-Water-Opacity3" reference panel:
 ; X = water, Y = opacity, tinted with the current brush color (same rendering and
@@ -139,12 +135,6 @@ global MiniPadLastDotColor := ""
 global MiniPadLastDotAppliedColor := ""
 global MiniPadRenderCache := Map()
 
-; Brush categories without a Water field (pencils...): learned once per category from the
-; Properties panel. Value 0 = "water not applicable" for those brushes.
-global CategoryHasWater := Map()           ; category -> true / false (absent = not learned yet)
-global CategoryWaterAbsentScans := Map()   ; category -> consecutive scans without water field
-global XYPadDragGuard := ""
-global XYPadDragGuardVisible := false
 
 ; Banner preview (translucent bar shown while color/opacity change), per drag space
 global BannerOnColorPanel := true
@@ -152,21 +142,18 @@ global BannerOnMixingPalette := true
 global BannerOnWaterOpacityPad := false
 global ColorDragTarget := ""
 global BannerPreviewMenu := ""
+global SimpleOrMultiMix := "Simple"       ; influence mix: "Simple" (two colors, from the origin) or "Multi" (from the current mix)
+global MixModeMenu := ""
 
 ; Dot size/colors (DotDiameter, TintWidth...) now live in DotWindow.ahk
 global LastRecallTick := 0
-global BrushListPrevL := "", BrushListPrevF := "", BrushListLastSource := "favorite"
 global GlobalColorBase := ""      ; Global color when the current color change started (square split while it changes)
 global BigStickyBandCount := 10
 
-global ColorHexId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet.color_panel_splitter.widget.widget_color_sliders.frameSliders.frameHEX.lineEditHEX"
 
 ; =====================================
 ; GLOBAL VARIABLES
 ; =====================================
-global WaterEl := ""
-global OpacityEl := ""
-global HexEl := ""
 global LastToolId := ""
 
 global DotGui := ""
@@ -182,29 +169,8 @@ global LastDotX := 0
 global LastDotY := 0
 global LastDotVisible := false
 
-global PendingValid := false
-global PendingX := 0
-global PendingY := 0
-global PendingWater := 0
-global PendingOpacity := 0
 
 global MyGui := ""
-global LastWaterValue := 50
-global LastOpacityValue := 100
-global XYGestureActive := false
-global XYGestureMiniTileRelative := false
-global XYGestureMiniTileStartX := 0
-global XYGestureMiniTileStartY := 0
-global XYGestureMiniTileStartWater := 50
-global XYGestureMiniTileStartOpacity := 100
-global XYShiftLockActive := false
-global XYShiftLockAxis := ""
-global XYShiftStartX := 0
-global XYShiftStartY := 0
-global XYShiftStartPctX := 0
-global XYShiftStartPctY := 0
-global XYShiftStartWater := 0
-global XYShiftStartOpacity := 0
 global BigShiftActive := false
 global BigShiftAxis := ""
 global BigShiftStartMX := 0
@@ -293,31 +259,28 @@ global StickyPaletteResults := Map()       ; key -> current result color, kept s
 global StickyInfluenceColors := Map()       ; key -> persistent influence color
 global StickyPaletteDotColors := Map()      ; key -> remembered dot color for this run
 global StickyPaletteSelectionKey := ""      ; temporary active-color marker used by brush sync
+global PadTargetZone := Map()           ; key -> "origin" | "result" | "influence": zone clicked last (Multi mix: where a color change made in Rebelle goes)
+global PadLastClickKey := ""            ; pad and zone found by the last click lookup, taken by SelectStickyPaletteColor
+global PadLastClickZone := ""
 global StickyPaletteSelectionColor := ""
 
 ; ---- Influence (Alt + drag on the split Big pad): see "Influence" further down ----
-global BigInfluenceKey := ""            ; pad whose influence gesture is running
+global InfluenceActive := false         ; an influence gesture (Shift + drag) is running, on a Big pad or on the Mini pad
+global InfluenceKey := ""               ; pad whose influence gesture is running
 global BigInfluenceMemory := Map()      ; key -> {origin, influence, result}: re-influence until edited
-global BigInfluenceOrigin := ""
-global BigInfluenceColor := ""          ; B, the influence color
-global BigInfluenceMix := ""            ; the mixed color shown now
-global BigInfluenceClickColor := ""
-global BigInfluenceStartX := 0
-global BigInfluenceMoved := false
-global BigInfluenceLastRate := -1
+global InfluenceOrigin := ""
+global InfluenceColor := ""             ; B, the influence color
+global InfluenceMix := ""               ; the mixed color shown now
+global InfluenceBase := ""              ; color the drag starts from (the current mix; Multi mix goes from it)
+global InfluenceClickColor := ""
+global InfluenceStartX := 0
+global InfluenceMoved := false
+global InfluenceRate0 := 0               ; Simple mix: rate memorized at the start of the drag (0 = result is the origin)
+global InfluenceRate := 0                ; Simple mix: rate reached by the drag
+global InfluenceLastRate := 2             ; impossible rate: forces the first update (rates are in -1..1)
 global BigInfluenceDeadZone := 4        ; px of movement before the drag counts (a tap does nothing)
 global BigInfluenceSpan := 1.2          ; drag length for 100 %, in pad widths
 global BigInfluenceCurve := 1.7         ; > 1: finer control for the first values (1 = straight)
-global InfluenceMixModel := "Spectral"  ; "Spectral" = paint-like mix (SpectralMix.ahk); "Linear" = plain blend, to compare
-global MiniInfluenceActive := false     ; the same gesture on the Mini pad
-global MiniInfluenceKey := ""
-global MiniInfluenceOrigin := ""
-global MiniInfluenceColor := ""
-global MiniInfluenceMix := ""
-global MiniInfluenceClickColor := ""
-global MiniInfluenceStartX := 0
-global MiniInfluenceMoved := false
-global MiniInfluenceLastRate := -1
 
 ; The old Auto-save active sticky color option is obsolete: Stickies commit color only through Edit.
 global StickyBackgroundMode := "White"
@@ -346,6 +309,7 @@ global BigStickyGestureStartY := 0
 global BigStickyGrabOffsetX := 0
 global BigStickyGrabOffsetY := 0
 global BigStickyGestureMoved := false
+global BigStickyGestureRamped := false      ; the soft start of a pad drag is over (see TrackBigStickyGesture)
 global BigStickyGesturePendingSelect := false
 global BigStickyGestureColor := ""
 global BigStickyGestureOnPad := false
@@ -370,8 +334,6 @@ global LeftSticky := ""                 ; the sticky just left because the tool 
 global LeftStickyMaxAgeMs := 0          ; how long it can be taken back (0 = no limit)
 global SpreadStickyColorEnabled := false
 global StickySequenceActive := false
-global StickyShortcutPending := false
-global StickyPrefetch := ""   ; {brush, color, tick} read while waiting for a possible 2nd press
 global ReturnGlobalColor := ""
 global SpreadExitColor := ""
 global LastDotSyncKey := ""
@@ -379,36 +341,20 @@ global StickyPresetsDirty := false
 global StickyIniWritten := Map()
 global CachedBrushInfo := ""
 global BrushReadFailed := false           ; the last periodic read of the current brush found none (tool without brush)
-global PipettePendingKey := ""           ; Sticky whose pipette (Alt + click) waits for the double-click delay
-global PipettePendingColor := ""
+
 global LastCmdBrushKnown := ""            ; last "brush known" state the command strip was refreshed for
 global CachedBrushHwnd := 0
 global CachedBrushPanelHwnd := 0
 global LastBrushCheck := 0
 global LastBrushSearch := 0
-global BrushUiaCache := Map()
-global StickyItemCache := Map()
-global StickyFavoritesCacheDirty := false
-global StickyCacheWindowSig := ""
-global StickyListCache := ""
-global StickyCategoryPanelCache := ""
-global StickyGroupHeaderCache := ""
-global FavoriteTabCache := ""
-global RecentTabCache := ""
-global FavoriteTabsWindowSig := ""
 global LastFavoriteGroupList := ""
-global PropsElCache := Map()
-global CategorySwitched := false
 global RecallDepth := 0
 global RecallSerial := 0
 global GlobalTileSelected := false
 global GlobalColorSampleCold := true
 global SyncIdleSafetyMs := 3000   ; no physical input: SyncDotColor still reads at least this often
-global BrushListPanelCache := Map()      ; panel AutomationId -> UIA element (periodic brush read only)
-global BrushListPanelMissTick := Map()   ; panel AutomationId -> tick when it was found absent
 global GlobalColorSampleKey := ""
 global GlobalColorSampleHex := ""
-global CategoryShortcuts := Map("watercolor", "+w", "ink", "+i", "favorite", "+b")
 global FavoritesTargetGroup := "Sticky"
 
 LoadStickyPresets()
@@ -430,89 +376,7 @@ Watchdog()
 ; =====================================
 ; CLICK HANDLING
 ; =====================================
-#HotIf IsMouseOverXYPad()
-
-~*LButton::
-{
-    global XYGestureActive, PendingValid, XYGestureMiniTileRelative
-    global MiniPadSourceKey
-
-    ; Prevent resetting state if a gesture is already active
-    if (XYGestureActive || MiniInfluenceActive)
-        return
-
-    PendingValid := false
-    HideXYPadDragGuard()               ; safety: never keep a guard from a previous press
-    MouseGetPos &mX, &mY
-
-    if GetKeyState("Ctrl", "P") {
-        ; Ctrl + drag on the pad block moves the whole palette
-        BeginStickyTileMove()
-        return
-    }
-
-    try {
-        state := GetXYPositionFast(mX, mY, &pctX, &pctY)
-        if ((state = "zone" || state = "tolerance") && MiniPadSourceKey = "")
-            return                  ; no Sticky bound to the Sticky pad yet
-        if (state = "zone" || state = "tolerance") {
-            clickedColor := GetMiniPadColorAtPoint(mX, &pressedOnDot)
-            if GetKeyState("Alt", "P") {
-                if (IsMiniInfluenceTarget())
-                    BeginMiniInfluence(mX, clickedColor)
-                else
-                    SchedulePipette(MiniPadSourceKey, clickedColor)
-                return
-            }
-            if (!pressedOnDot) {
-                ; also selects the Sticky (tile, brush, indicator) when it was not the active one
-                SelectStickyPaletteColor(MiniPadSourceKey, clickedColor)
-                return
-            }
-        }
-
-        if (state = "stickySpread") {
-            HandleStickySpreadClick()
-            return
-        }
-
-        if (state = "stickyDelete" || state = "stickyEdit" || state = "stickyAdd") {
-            brush := GetCurrentBrushInfo(GetNavWindowHwnd(), true)
-            if (!IsObject(brush)) {
-                ShowOSD("Cannot identify the current brush.", 3000)
-                return
-            }
-            CacheCurrentBrush(brush, GetNavWindowHwnd(), true)
-
-            if (!TryReadCurrentHex(&color)) {
-                ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
-                return
-            }
-
-            HandleStickyAction(state, brush, color, "Mini command strip")
-            return
-        }
-
-        if (state != "zone" && state != "tolerance") {
-            return
-        }
-
-        XYGestureActive := true
-        XYGestureMiniTileRelative := false
-        ShowXYPadDragGuard()           ; like the Big squares: no drawing until the pen is released
-        BeginXYGestureAxisLock(mX, mY, pctX, pctY)
-        SetTimer HideXYColorSquare, 0
-        UpdateXYGesturePoint(mX, mY, pctX, pctY)
-        SetTimer TrackXYGesture, 20
-    } catch {
-        XYGestureActive := false
-        HideXYPadDragGuard()
-    }
-}
-
-#HotIf
-
-#HotIf WinActive("ahk_group " . NavWinExe) and !IsMouseOverXYPad() and !IsMouseOverStickyTile() and !IsMouseOverBigSticky()
+#HotIf WinActive("ahk_group " . NavWinExe) and !IsMouseOverStickyTile() and !IsMouseOverBigSticky()
 
 ~*LButton::
 {
@@ -534,496 +398,58 @@ Watchdog()
 
 #HotIf
 
-; Makes sure the brush is in Favorites (group 'Sticky').
-; Returns {status, name, detail}, status = "exists" | "added" | "nogroup" | "unseen"
-; (name = full brush name as listed in Favorites). Throws on UIA failure.
-EnsureBrushInFavorites(info)
-{
-    global FavoritesTargetGroup
-
-    brushName := GetFullBrushName(info)
-
-    ; Copy the current brush preset
-    Send "^+c"
-    Sleep 50
-
-
-
-    ; Reach Favorites
-    categoryId := GetBrushCategoryPanelId("FAVORITE")
-    panel := FindBrushCategoryPanel(categoryId)
-    if (!panel || !IsUiaElementAlive(panel)) {
-        if (!TrySwitchCategoryByShortcut("FAVORITE", categoryId, &panel))
-            throw Error("Favorites category not reachable")
-    }
-    if (!EnsureFavoriteTabSelected())
-        throw Error("Could not open the Favorite tab.")
-
-    box := GetFavoritesBox(categoryId, panel)
-    if (!box)
-        throw Error("Favorites brush box not found")
-
-    header := FindFavoriteGroupHeader(box)
-    if (!header)
-        return {status: "nogroup", name: brushName, detail: "", group: ""}
-
-        ; Select Sticky as the paste target
-    SelectFavoriteGroup(header)
-
-    box := GetFavoritesBox(categoryId, panel)
-    header := box ? FindFavoriteGroupHeader(box) : ""
-    if (!box || !header) {
-        Sleep 80
-        box := GetFavoritesBox(categoryId, panel)
-        header := box ? FindFavoriteGroupHeader(box) : ""
-    }
-    if (!box || !header)
-        throw Error("Favorites Sticky group was lost")
-
-
-
-    ; Always wait and re-read the tree before any further click or paste:
-    ; stale coordinates can make Rebelle interpret a click as a brush move.
-    EnsureFavoriteGroupOpen(header)
-
-    box := GetFavoritesBox(categoryId, panel)
-    header := box ? FindFavoriteGroupHeader(box) : ""
-
-    if (!box || !header) {
-        Sleep 100
-        box := GetFavoritesBox(categoryId, panel)
-        header := box ? FindFavoriteGroupHeader(box) : ""
-    }
-
-    if (!box || !header)
-        throw Error("Favorites Sticky group was lost while opening it")
-
-
-        
-
-    ; Snapshot only Sticky; copies in other groups do not count.
-    before := GetFavoriteGroupBrushNames(header)
-
-    if (FavoritesHasBrush(before, brushName)) {
-        return {status: "exists", name: brushName
-            , detail: SelectFavoriteBrush(brushName, panel), group: FavoritesTargetGroup}
-    }
-
-    ; Add it to Sticky even if it exists in a different Favorites group
-    Send "^+v"
-
-    start := A_TickCount
-    newName := WaitForNewFavorite(categoryId, before, 800, &after, &header, panel)
-    if (newName = "") {
-        if (!EnsureFavoriteTabSelected())
-            throw Error("Could not reopen the Favorite tab.")
-        box := GetFavoritesBox(categoryId, panel)
-        header := box ? FindFavoriteGroupHeader(box) : ""
-        if (header) {
-            EnsureFavoriteGroupOpen(header)
-            Sleep 100
-        }
-        newName := WaitForNewFavorite(categoryId, before, 500, &after, &header, panel)
-
-        ; Confirm the new item after ensuring the Sticky list is visible.
-        if (newName = "") {
-            box := GetFavoritesBox(categoryId, panel)
-            header := box ? FindFavoriteGroupHeader(box) : ""
-            if (header) {
-                EnsureFavoriteGroupOpen(header)
-                Sleep 150
-            }
-            newName := WaitForNewFavorite(categoryId, before, 500, &after, &header, panel)
-        }
-    }
-
-    if (newName = "") {
-        return {status: "unseen", name: brushName, group: ""
-            , detail: "Items before/after : " . before.Length . " / " . after.Length}
-    }
-
-
-    detail := SelectFavoriteBrush(newName, panel)
-    return {status: "added", name: newName, group: FavoritesTargetGroup
-        , detail: detail}
-}
-
-GetFullBrushName(info)
-{
-    ; Never completes a truncated Properties label: the full name comes from the lists.
-    if (info.HasOwnProp("fullName") && info.fullName != "")
-        return info.fullName
-    if (info.HasOwnProp("nameSource") && info.nameSource = "label") {
-        src := "", favName := ""
-        name := ResolveSelectedBrushName(info.category, &src, &favName)
-        return favName != "" ? favName : name
-    }
-    return info.name
-}
-
-GetFavoritesBox(categoryId, panel := "")
-{
-    if (!panel || !IsUiaElementAlive(panel))
-        panel := FindBrushCategoryPanel(categoryId)
-    if (!panel)
-        return ""
-    return panel.FindFirst({AutomationId: categoryId . ".frameBrushPresets.boxBrushPresets"})
-}
-
-FindFavoriteGroupHeader(box)
-{
-    global FavoritesTargetGroup
-
-    try {
-        return box.FindFirst({Name: FavoritesTargetGroup, Type: "Text"})
-    } catch {
-        return ""
-    }
-}
-
-SelectFavoriteGroup(header)
-{
-    ; Clicking the group NAME selects it as the paste target (no open/close toggle)
-    header.Click("left", 1, "", "", false, 0)
-}
-
-ToggleFavoriteGroup(header)
-{
-    ; Clicking the arrow opens a closed group (and closes an open one)
-    images := header.Parent.FindAll({Type: "Image"}, 2)
-    if (images.Length = 0)
-        throw Error("The group header arrow image was not found.")
-    images[1].Click("left", 1, "", "", false, 0)
-}
-
-WaitForNewFavorite(categoryId, before, timeoutMs, &after, &header, panel := "")
-{
-    after := before
-
-    ; FAST PATH – the new preset collage always lands at the FIRST slot
-    ; of the Sticky group. After a short pause we ask Rebelle once whether
-    ; the current list already contains the new name. If it does, we return
-    ; it immediately instead of waiting up to 800 ms polling.
-    if (IsFavoriteStickyHeaderValid(header)) {
-        pollStart := A_TickCount
-        while (A_TickCount - pollStart < 400) {
-            Sleep 15
-            names := GetFavoriteGroupBrushNames(header)
-            newName := FavoritesNewName(before, names)
-            if (newName != "") {
-                after := names
-                return newName
-            }
-        }
-    }
-
-    ; Fallback: keep the original polling loop (check every 15 ms).
-    start := A_TickCount
-    while (A_TickCount - start < timeoutMs) {
-        Sleep 15
-        if (!IsFavoriteStickyHeaderValid(header)) {
-            box := GetFavoritesBox(categoryId, panel)
-            header := box ? FindFavoriteGroupHeader(box) : ""
-        }
-        if (!header)
-            continue
-        after := GetFavoriteGroupBrushNames(header)
-        if (after.Length > before.Length)
-            return FavoritesNewName(before, after)
-    }
-    return ""
-}
-
-
-SelectFavoriteBrush(name, panel := "")
-{
-    global FavoritesTargetGroup
-
-    ; Same info shape as a sticky brush, with FAVORITE as category
-    ; The brush was just added to / found in the Sticky group: no need to look its group up.
-    group := FavoritesTargetGroup
-    info := {category: "FAVORITE", name: name, group: group}
-    key := StrLower("FAVORITE|" . name)
-    try {
-        SelectBrush(info, key, true, panel)
-        return "selected"
-    } catch as err {
-        return "NOT selected : " . err.Message
-    }
-}
-
-GetFavoriteGroupBrushNames(header)
-{
-    names := []
-    try {
-        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
-        if (!list)
-            return names
-
-        for item in list.FindAll({Type: "ListItem"}) {
-            try names.Push(item.Name)
-        }
-    }
-    return names
-}
-
-GetFavoriteGroupBrushItem(brushName, &status, &headerOut, cacheGroupItems := false)
-{
-    status := "unknown"
-    headerOut := ""
-    categoryId := GetBrushCategoryPanelId("FAVORITE")
-    if (!EnsureBrushCategoryVisible("FAVORITE", &panel) || !EnsureFavoriteTabSelected())
-        return ""
-
-    box := ""
-    try box := GetFavoritesBox(categoryId)
-    catch
-        return ""
-    if (!box)
-        return ""
-    header := FindFavoriteGroupHeader(box)
-    if (!header) {
-        status := "missing"
-        return ""
-    }
-
-    item := FindFavoriteGroupBrushItemInList(header, brushName, &status, cacheGroupItems)
-    if (status = "found")
-        headerOut := header
-    return item
-}
-
-; Searches only the current Sticky list and returns fresh ListItem elements.
-FindFavoriteGroupBrushItemInList(header, brushName, &status, cacheGroupItems := false)
-{
-    global LastFavoriteGroupList, StickyItemCache
-
-    LastFavoriteGroupList := ""
-    status := "unknown"
-    if (!IsFavoriteStickyHeaderValid(header))
-        return ""
-
-    try {
-        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
-        if (!list)
-            return ""
-        LastFavoriteGroupList := list
-        wanted := NormalizeBrushName(brushName)
-        matchedItem := ""
-        for item in list.FindAll({Type: "ListItem"}) {
-            try {
-                itemName := NormalizeBrushName(item.Name)
-                if (cacheGroupItems && itemName != "" && !StickyItemCache.Has(itemName))
-                    StickyItemCache[itemName] := item
-                if (itemName = wanted && !matchedItem) {
-                    matchedItem := item
-                    if (!cacheGroupItems) {
-                        status := "found"
-                        return item
-                    }
-                }
-            }
-        }
-        if (matchedItem) {
-            status := "found"
-            return matchedItem
-        }
-        status := "missing"
-    } catch {
-    }
-    return ""
-}
-
-; Reuses the Sticky header when valid, but always reads the list items fresh.
-FindStickyFavoriteBrushItem(brushName, &status, &headerOut)
-{
-    global StickyGroupHeaderCache, LastFavoriteGroupList
-
-    LastFavoriteGroupList := ""
-    status := "unknown"
-    headerOut := IsFavoriteStickyHeaderValid(StickyGroupHeaderCache)
-        ? StickyGroupHeaderCache : ""
-    if (!headerOut) {
-        categoryId := GetBrushCategoryPanelId("FAVORITE")
-        box := GetFavoritesBox(categoryId)
-        headerOut := box ? FindFavoriteGroupHeader(box) : ""
-    }
-    if (!headerOut) {
-        status := "missing"
-        return ""
-    }
-    StickyGroupHeaderCache := headerOut
-
-    item := FindFavoriteGroupBrushItemInList(headerOut, brushName, &status)
-    return item
-}
-
-; Opens Sticky if needed, then selects the brush.
-SelectFavoriteBrushByOpeningGroup(brushName)
-{
-    global LastFavoriteGroupList
-
-    categoryId := GetBrushCategoryPanelId("FAVORITE")
-    box := GetFavoritesBox(categoryId)
-    header := box ? FindFavoriteGroupHeader(box) : ""
-    if (!header)
-        return ""
-
-    EnsureFavoriteGroupOpen(header)
-
-    wanted := NormalizeBrushName(brushName)
-    Loop 6 {
-        box := GetFavoritesBox(categoryId)
-        header := box ? FindFavoriteGroupHeader(box) : ""
-        if (!header)
-            return ""
-        item := ""
-        try {
-            list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
-            if (list) {
-                for candidate in list.FindAll({Type: "ListItem"}) {
-                    try {
-                        if (NormalizeBrushName(candidate.Name) = wanted) {
-                            item := candidate
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        if (item) {
-            if (SelectStickyBrushItem(item, 500)) {
-                LastFavoriteGroupList := list
-                return item
-            }
-            break
-        }
-        Sleep 50
-    }
-
-    return ""
-}
 
 NormalizeBrushName(name)
 {
     return StrLower(Trim(RegExReplace(name, "\s+", " ")))
 }
 
-FavoritesHasBrush(names, brushName)
-{
-    wanted := NormalizeBrushName(brushName)
-    for name in names {
-        if (NormalizeBrushName(name) = wanted)
-            return true
-    }
-    return false
-}
-
-FavoritesNewName(before, after)
-{
-    counts := Map()
-    for name in before
-        counts[name] := counts.Has(name) ? counts[name] + 1 : 1
-    for name in after {
-        if (counts.Has(name) && counts[name] > 0)
-            counts[name] -= 1
-        else
-            return name
-    }
-    return ""
-}
-
 HandleStickyBrushShortcut()
 {
-    global StickyShortcutPending, StickyPrefetch
-
-    if (StickyShortcutPending) {
-        SetTimer CommitStickyBrushShortcut, 0
-        StickyShortcutPending := false
-        StickyPrefetch := ""
-        EditCurrentStickyBrush()
-        return
-    }
-
-    StickyShortcutPending := true
-    StickyPrefetch := ""
-    ; Short fixed wait for a possible 2nd press (edit), capped by the system double-click time.
-    waitMs := Min(DllCall("GetDoubleClickTime", "UInt"), 300)
-
-    ; Read brush and color first. Critical defers a 2nd press until the reads are done.
-    ; The wait only starts after the reads, so a 2nd press made during them is still seen.
-    Critical "On"
-    try {
-        hwnd := GetNavWindowHwnd()
-        if (hwnd) {
-            brush := GetCurrentBrushInfo(hwnd, true)
-            if (IsObject(brush) && TryReadCurrentHex(&color)) {
-                CacheCurrentBrush(brush, hwnd, true)
-                StickyPrefetch := {brush: brush, color: color, tick: A_TickCount}
-            }
-        }
-    }
-    SetTimer CommitStickyBrushShortcut, -waitMs   ; still inside Critical: no gap before Critical "Off"
-    Critical "Off"
+    ; Space + B = add, immediately. Edit = the edit button, or Shift + click on the selected pad's number.
+    RunStickyAction("stickyAdd")
 }
 
-EditCurrentStickyBrush()
+; Reads the current brush and Rebelle's HEX color (the context of every Sticky command).
+; quiet = no OSD on failure (prefetch while waiting for a 2nd press).
+ReadStickyBrushAndColor(&brush, &color, quiet := false)
 {
+    brush := ""
+    color := ""
     hwnd := GetNavWindowHwnd()
     if (!hwnd) {
-        ShowOSD("Rebelle window was not found.", 2500)
-        return
+        if (!quiet)
+            ShowOSD("Rebelle window was not found.", 2500)
+        return false
     }
-
     brush := GetCurrentBrushInfo(hwnd, true)
     if (!IsObject(brush)) {
-        ShowOSD("Cannot identify the current brush.", 3000)
-        return
+        if (!quiet)
+            ShowOSD("Cannot identify the current brush.", 3000)
+        return false
     }
     CacheCurrentBrush(brush, hwnd, true)
-
     if (!TryReadCurrentHex(&color)) {
-        ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
-        return
+        if (!quiet)
+            ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
+        return false
     }
-
-    HandleStickyAction("stickyEdit", brush, color)
+    return true
 }
 
-CommitStickyBrushShortcut()
+; Single entry for every Sticky command (Mini strip, Big strip, Space+b): add / edit / delete.
+; pre = {brush, color, tick} already read (shortcut prefetch); otherwise both are read now.
+RunStickyAction(action, pre := "")
 {
-    global StickyShortcutPending, StickyPrefetch
-
-    StickyShortcutPending := false
-    pre := StickyPrefetch
-    StickyPrefetch := ""
     if (IsObject(pre) && A_TickCount - pre.tick < 2000) {
-        SaveStickyBrushAction(pre.brush, pre.color, "", false, "shortcut")
+        HandleStickyAction(action, pre.brush, pre.color)
         return
     }
-
-    hwnd := GetNavWindowHwnd()
-    if (!hwnd) {
-        ShowOSD("Rebelle window was not found.", 2500)
-        return
-    }
-
-    brush := GetCurrentBrushInfo(hwnd, true)
-    if (!IsObject(brush)) {
-        ShowOSD("Cannot identify the current brush.", 3000)
-        return
-    }
-    CacheCurrentBrush(brush, hwnd, true)
-
-    if (!TryReadCurrentHex(&color)) {
-        ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
-        return
-    }
-
-    SaveStickyBrushAction(brush, color, "", false, "shortcut")
+    if (ReadStickyBrushAndColor(&brush, &color))
+        HandleStickyAction(action, brush, color)
 }
 
-SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source := "zone")
+SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false)
 {
     global StickyBrushInfo, FavoritesTargetGroup, ActiveStickyKey, GlobalTileSelected
 
@@ -1154,42 +580,11 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false, source :=
     if (isUpdate) {
         ShowOSD("Sticky updated: " . displayName . note, 1500)
     } else {
-        verb := source = "zone" ? "added" : "saved"
-        ShowOSD("Sticky " . verb . ": " . displayName . note, note = "" ? 1500 : 2000)
+        ShowOSD("Sticky added: " . displayName . note, note = "" ? 1500 : 2000)
         ; When EnsureBrushInFavorites ran, Rebelle is already on the Favorites copy.
         RecallStickyBrush(stickyId, GetNavWindowHwnd(), !favoriteSelectionRequired)
     }
     SetTimer RefreshStickySync, -1
-    return true
-}
-
-CaptureStickyBrushValues(brush, &water, &opacity)
-{
-    global WaterEl, OpacityEl, LastToolId, LastWaterValue, LastOpacityValue
-
-    SetPropsElementsForCategory(brush.category)
-    suffix := "_" . brush.category
-    if (!OpacityEl || SubStr(LastToolId, -StrLen(suffix)) != suffix)
-        return false
-    ; brush without a Water field (pencil...): only color and opacity count, water = 0
-    noWater := !WaterEl && CategoryHasNoWater(brush.category)
-    if (!WaterEl && !noWater)
-        return false
-
-    try {
-        waterValue := noWater ? 0 : WaterEl.Value
-        opacityValue := OpacityEl.Value
-    } catch {
-        return false
-    }
-    if (!IsNumber(waterValue) || !IsNumber(opacityValue))
-        return false
-
-    water := noWater ? 0 : Max(0, Min(100, Integer(waterValue)))
-    opacity := Max(0, Min(100, Integer(opacityValue)))
-    if (!noWater)
-        LastWaterValue := water
-    LastOpacityValue := opacity
     return true
 }
 
@@ -1354,7 +749,7 @@ IsStickyCategoryAllowed(brush)
     return StickyAllowedCategories.Has(NormalizeStickyCategory(brush.category))
 }
 
-HandleStickyAction(action, brush, color, source := "")
+HandleStickyAction(action, brush, color)
 {
     global GlobalTileSelected, StickyGlobalTileKey
 
@@ -1372,7 +767,7 @@ HandleStickyAction(action, brush, color, source := "")
     stickyId := GetStickyModeKey(brush)
     if (action = "stickyDelete") {
         if (stickyId != "")
-            DeleteStickyPadLocal(stickyId)      ; same path as Alt + double click: the brush stays in Favorites > Sticky
+            DeleteStickyPadLocal(stickyId)      ; same path as Ctrl + Alt + click: the brush stays in Favorites > Sticky
         else
             ShowOSD("No Sticky selected to delete.", 2500)
         return
@@ -1383,14 +778,14 @@ HandleStickyAction(action, brush, color, source := "")
             ShowOSD("No Sticky selected to modify.", 2500)
             return
         }
-        SaveStickyBrushAction(brush, color, stickyId, true, "zone")
+        SaveStickyBrushAction(brush, color, stickyId, true)
     } else {
         if (!IsStickyCategoryAllowed(brush)) {
             ShowOSD("No Sticky for this tool"
                 . ((IsObject(brush) && brush.HasOwnProp("category")) ? " (" . brush.category . ")" : "") . ".", 3000)
             return
         }
-        SaveStickyBrushAction(brush, color, "", false, "zone")
+        SaveStickyBrushAction(brush, color)
     }
 }
 
@@ -1413,7 +808,7 @@ LoadStickyPresets()
     global StickyDisplayMode, MiniStickyLayout, BigStickyLayout, BigStickySavedRelX, BigStickySavedRelY
     global GlobalWater, GlobalOpacity
 	global StickyBackgroundMode, StickyBackgroundHex
-    global StickyOrphanCount
+    global StickyOrphanCount, SimpleOrMultiMix
 
     try StickyOrphanCount := Max(0, Integer(IniRead(StickyPresetsFile, "StickyCleanup", "OrphanCount", "0")))
     try {
@@ -1432,6 +827,8 @@ LoadStickyPresets()
         BannerOnColorPanel := IniRead(StickyPresetsFile, "StickyDisplay", "BannerOnColorPanel", "1") = "1"
         BannerOnMixingPalette := IniRead(StickyPresetsFile, "StickyDisplay", "BannerOnMixingPalette", "1") = "1"
         BannerOnWaterOpacityPad := IniRead(StickyPresetsFile, "StickyDisplay", "BannerOnWaterOpacityPad", "0") = "1"
+        SimpleOrMultiMix := (IniRead(StickyPresetsFile, "StickyDisplay", "SimpleOrMultiMix", "Simple") = "Multi")
+            ? "Multi" : "Simple"
     } catch {
     }
     try {
@@ -1577,7 +974,7 @@ SaveStickyPresetsNow()
     global BigStickyAnchorMon, UiScalePercent
     global GlobalWater, GlobalOpacity
 	global StickyBackgroundMode, StickyBackgroundHex
-    global StickyOrphanCount
+    global StickyOrphanCount, SimpleOrMultiMix
 
     try {
         if (!FileExist(StickyPresetsFile))
@@ -1638,6 +1035,7 @@ SaveStickyPresetsNow()
         IniWriteChanged(BannerOnColorPanel ? "1" : "0", StickyPresetsFile, "StickyDisplay", "BannerOnColorPanel")
         IniWriteChanged(BannerOnMixingPalette ? "1" : "0", StickyPresetsFile, "StickyDisplay", "BannerOnMixingPalette")
         IniWriteChanged(BannerOnWaterOpacityPad ? "1" : "0", StickyPresetsFile, "StickyDisplay", "BannerOnWaterOpacityPad")
+        IniWriteChanged(SimpleOrMultiMix, StickyPresetsFile, "StickyDisplay", "SimpleOrMultiMix")
         if (IsNumber(StickyTileX) && IsNumber(StickyTileY) && IsObject(StickyTileAnchorMon)) {
             IniWriteChanged(StickyTileX - StickyTileAnchorMon.l, StickyPresetsFile, "Layout", "RelX")
             IniWriteChanged(StickyTileY - StickyTileAnchorMon.t, StickyPresetsFile, "Layout", "RelY")
@@ -1649,21 +1047,6 @@ SaveStickyPresetsNow()
     } catch as err {
         ShowOSD("Could not save Sticky presets:`n" . err.Message, 3500)
     }
-}
-
-GetStickyPickerCategoryLabel(category)
-{
-    ; AQUARELLE_PAINT_WATERCOLOR -> "Watercolor", AQUARELLE_PAINT_EXPRESS_OIL -> "ExpressOil" (all the words
-    ; after PAINT_, so that it stays different from "Oil"). Any other id: its last word.
-    if RegExMatch(category, "i)(?:^|_)PAINT_(.+)$", &match) {
-        label := ""
-        for word in StrSplit(match[1], "_")
-            label .= StrUpper(SubStr(word, 1, 1)) . StrLower(SubStr(word, 2))
-        return label
-    }
-    parts := StrSplit(category, "_")
-    label := parts[parts.Length]
-    return StrUpper(SubStr(label, 1, 1)) . StrLower(SubStr(label, 2))
 }
 
 ; Short text of the category labels (thumbnails): only the long names are shortened.
@@ -1679,7 +1062,7 @@ GetStickyCategoryShortText(label)
 
 InitializeTrayMenu()
 {
-    global BannerPreviewMenu
+    global BannerPreviewMenu, MixModeMenu
 
     A_TrayMenu.Add("Sticky modes...", (*) => ShowStickyModesGui())
     A_TrayMenu.Add("Clean Sticky Favorites", (*) => CleanStickyFavorites())
@@ -1690,6 +1073,38 @@ InitializeTrayMenu()
     BannerPreviewMenu.Add("On water opacity pad", ToggleBannerPreview.Bind("waterOpacityPad"))
     UpdateBannerPreviewMenu()
     A_TrayMenu.Add("Banner preview...", BannerPreviewMenu)
+
+    MixModeMenu := Menu()
+    MixModeMenu.Add("Simple mix", SetSimpleOrMultiMix.Bind("Simple"))
+    MixModeMenu.Add("Multi mix", SetSimpleOrMultiMix.Bind("Multi"))
+    UpdateMixModeMenu()
+    A_TrayMenu.Add("Mix mode...", MixModeMenu)
+}
+
+; Influence mix mode (Shift + drag on a split pad): Simple = two-color mix from the origin (current behavior),
+; Multi = mix continues from the current mix. The gesture itself does not read this setting yet.
+SetSimpleOrMultiMix(mode, *)
+{
+    global SimpleOrMultiMix
+
+    SimpleOrMultiMix := (mode = "Multi") ? "Multi" : "Simple"
+    UpdateMixModeMenu()
+    SaveStickyPresets()
+}
+
+UpdateMixModeMenu()
+{
+    global MixModeMenu, SimpleOrMultiMix
+
+    if (!IsObject(MixModeMenu))
+        return
+    if (SimpleOrMultiMix = "Multi") {
+        MixModeMenu.Check("Multi mix")
+        MixModeMenu.Uncheck("Simple mix")
+    } else {
+        MixModeMenu.Check("Simple mix")
+        MixModeMenu.Uncheck("Multi mix")
+    }
 }
 
 ; Banner preview: the translucent bar shown over Rebelle while color/opacity change,
@@ -1742,15 +1157,11 @@ UpdateBannerPreviewMenu()
 
 SetStickyDisplayMode(mode, *)
 {
-    global StickyDisplayMode, XYGestureActive, PendingValid, XYGestureMiniTileRelative
+    global StickyDisplayMode
 
     StickyDisplayMode := mode = "Big" ? "Big" : "Mini"
-    if (StickyDisplayMode = "Big") {
-        XYGestureActive := false, PendingValid := false
-        XYGestureMiniTileRelative := false
-        SetTimer TrackXYGesture, 0
+    if (StickyDisplayMode = "Big")
         HideXYColorSquare()
-    }
     RefreshStickyModesGui()
     SaveStickyPresets()
     RefreshStickyTileRow()
@@ -1926,486 +1337,6 @@ GetRestoredWindowCenter(hwnd, &centerX, &centerY)
 }
 
 
-
-
-GetRebelleWindowSig()
-{
-    global NavWinExe
-
-    sig := ""
-    for hwnd in WinGetList("ahk_group " . NavWinExe)
-        sig .= hwnd . ","
-    return sig
-}
-
-; Sticky stored in Favorites : select the copy there (full name, group 'Sticky').
-; If it is gone, error msg
-; ---- Sticky recall UIA cache -------------------------------------------------------
-; After the first recall, the repeated root-level UIA searches (Favorites panel, tabs, group
-; list) are skipped. They are slow when the brush panel is docked, because the UIA tree is
-; then the whole main window. Every cached element is validated (visible, same name) before
-; use, and any doubt falls back to the original full lookup: a floating panel never pays
-; more than a few property reads.
-ClearStickyUiaCache()
-{
-    global StickyItemCache, StickyListCache, StickyCategoryPanelCache, StickyGroupHeaderCache
-    global FavoriteTabCache, RecentTabCache, FavoriteTabsWindowSig
-
-    StickyItemCache := Map()
-    StickyListCache := ""
-    StickyCategoryPanelCache := ""
-    StickyGroupHeaderCache := ""
-    FavoriteTabCache := ""
-    RecentTabCache := ""
-    FavoriteTabsWindowSig := ""
-}
-
-InvalidateStickyItemsAfterFavoriteRemoval()
-{
-    global StickyItemCache, StickyListCache, LastFavoriteGroupList
-    global StickyFavoritesCacheDirty
-
-    StickyItemCache := Map()
-    StickyListCache := ""
-    LastFavoriteGroupList := ""
-    StickyFavoritesCacheDirty := true
-}
-
-IsStickyItemValid(item, wanted)
-{
-    if (!item || !IsUiaElementAlive(item))
-        return false
-    try {
-        if (NormalizeBrushName(item.Name) != wanted)
-            return false
-        r := item.BoundingRectangle
-        return r.r > r.l && r.b > r.t
-    } catch {
-        return false
-    }
-}
-
-GetStickyItemFromCache(wanted)
-{
-    global StickyItemCache, StickyListCache, StickyCacheWindowSig
-
-    ; A different set of Rebelle windows (panel floating <-> docked) makes every cached element stale.
-    sig := GetRebelleWindowSig()
-    if (sig != StickyCacheWindowSig) {
-        ClearStickyUiaCache()
-        StickyCacheWindowSig := sig
-    }
-
-    if (StickyItemCache.Has(wanted)) {
-        item := StickyItemCache[wanted]
-        if IsStickyItemValid(item, wanted)
-            return item
-        StickyItemCache.Delete(wanted)
-    }
-    if (!StickyListCache || !IsUiaElementAlive(StickyListCache)) {
-        StickyListCache := ""
-        return ""
-    }
-    ; The Sticky group list is known and visible: only look inside it (no root search).
-    try {
-        for candidate in StickyListCache.FindAll({Type: "ListItem"}) {
-            try {
-                if (NormalizeBrushName(candidate.Name) = wanted) {
-                    StickyItemCache[wanted] := candidate
-                    return candidate
-                }
-            }
-        }
-    } catch {
-        StickyListCache := ""
-    }
-    return ""
-}
-
-TrySelectStickyBrushFromCache(info, brushKey, contextReady := false)
-{
-    global CachedBrushInfo, CachedBrushPanelHwnd, StickyItemCache, StickyCacheWindowSig
-    global StickyCategoryPanelCache
-
-    ; A different brush cannot be clicked before the Favorites context is ready.
-    ; Reuse the current selection when it is already the requested Sticky brush.
-    if (!contextReady && (!IsObject(CachedBrushInfo) || CachedBrushInfo.key != brushKey))
-        return false
-    ; The original brush is selected in its category (not the Favorites copy): the Favorites item may
-    ; still look selected (stale), so the full route that opens Favorites must run.
-    if (!contextReady && CachedBrushInfo.HasOwnProp("nameSource") && CachedBrushInfo.nameSource = "list")
-        return false
-
-    ; Only use cached items for a docked panel; floating-panel behavior stays unchanged.
-    mainHwnd := GetMainNavWindowHwnd()
-    if (!mainHwnd || CachedBrushPanelHwnd != mainHwnd)
-        return false
-
-    sig := GetRebelleWindowSig()
-    if (sig != StickyCacheWindowSig) {
-        ClearStickyUiaCache()
-        StickyCacheWindowSig := sig
-        return false
-    }
-
-    ; A cached ListItem can resolve to the same row index in another visible category.
-    ; Only click it while the Favorites category panel itself is still visible.
-    if (!IsUiaElementAlive(StickyCategoryPanelCache))
-        return false
-
-    wanted := NormalizeBrushName(info.fullName)
-    if (wanted = "" || !StickyItemCache.Has(wanted))
-        return false
-
-    item := StickyItemCache[wanted]
-    if (!IsStickyItemValid(item, wanted)) {
-        StickyItemCache.Delete(wanted)
-        return false
-    }
-
-    if (IsObject(CachedBrushInfo) && CachedBrushInfo.key = brushKey && IsBrushSelected(item))
-        return true
-
-    try {
-        if (SelectStickyBrushItem(item, 500))
-            return true
-    } catch {
-    }
-    StickyItemCache.Delete(wanted)
-    return false
-}
-
-ActivateFavoriteBrushCategory()
-{
-    if (!IsTextFieldFocused()) {
-        Send "+b"
-        Sleep 40
-        return true
-    }
-
-    favoriteButton := FindRebelleElement({
-        AutomationId: "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonFavorite"
-    })
-    if (!favoriteButton)
-        return false
-    return favoriteButton.Click()
-}
-
-SelectStickyBrush(info, brushKey)
-{
-    global FavoritesTargetGroup, StickyItemCache, StickyListCache, StickyCategoryPanelCache
-    global StickyGroupHeaderCache, StickyCacheWindowSig, LastFavoriteGroupList, CachedBrushPanelHwnd
-
-    if (info.location != "FAVORITE" || info.fullName = "")
-        throw Error("Brush is not registered in Favorites > Sticky.")
-
-    wanted := NormalizeBrushName(info.fullName)
-    mainHwnd := GetMainNavWindowHwnd()
-    docked := mainHwnd && (CachedBrushPanelHwnd = mainHwnd)
-    if (docked) {
-        ; Switch to Favorites before using any cached ListItem; its row index is shared
-        ; with whichever brush category was previously active.
-        activated := ActivateFavoriteBrushCategory()
-        if (!activated)
-            throw Error("Favorites could not be opened.")
-    }
-    sig := GetRebelleWindowSig()
-    if (sig != StickyCacheWindowSig) {
-        ClearStickyUiaCache()
-        StickyCacheWindowSig := sig
-    }
-    if (!docked)
-        ClearStickyUiaCache()
-    favoritePanel := IsUiaElementAlive(StickyCategoryPanelCache) ? StickyCategoryPanelCache : ""
-    if (!favoritePanel && !EnsureBrushCategoryVisible("FAVORITE", &favoritePanel))
-        throw Error("Favorites could not be opened.")
-    tabResult := EnsureFavoriteTabSelected()
-    if (!tabResult)
-        throw Error("Could not open the Favorite tab to check Favorites > "
-            . FavoritesTargetGroup . ".")
-    ; Coming from Recent: the list is rebuilt after the switch. Looking for the Sticky group
-    ; or clicking a cached row before that lands on the old content.
-    if (tabResult = 2)
-        Sleep 120
-
-    categoryId := GetBrushCategoryPanelId("FAVORITE")
-    header := IsFavoriteStickyHeaderValid(StickyGroupHeaderCache) ? StickyGroupHeaderCache : ""
-    if (!header) {
-        box := GetFavoritesBox(categoryId)
-        header := box ? FindFavoriteGroupHeader(box) : ""
-        if (!header)
-            throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found.")
-        StickyGroupHeaderCache := header
-    }
-    groupState := GetFavoriteGroupOpenStateByHeight(header)
-    if (groupState != 1) {
-        groupState := EnsureFavoriteGroupOpen(header)
-        if (groupState = 2) {
-            box := GetFavoritesBox(categoryId)
-            header := box ? FindFavoriteGroupHeader(box) : ""
-            if (!header)
-                throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found after opening it.")
-            StickyGroupHeaderCache := header
-            Sleep 80
-        }
-    }
-
-    ; Open Sticky before clicking cached or hidden ListItems.
-    if (docked && groupState != 2 && TrySelectStickyBrushFromCache(info, brushKey, true))
-        return
-
-    LastFavoriteGroupList := ""
-
-    item := ""
-    membership := "unknown"
-    try {
-        item := GetFavoriteGroupBrushItem(info.fullName, &membership, &header, true)
-    } catch {
-        membership := "unknown"
-    }
-    if (membership != "found" || !item || !IsFavoriteTabSelected()) {
-        if (!EnsureFavoriteTabSelected())
-            throw Error("Could not open the Favorite tab to check Favorites > "
-                . FavoritesTargetGroup . ".")
-        Sleep 120
-        item := ""
-        membership := "unknown"
-        try {
-            item := GetFavoriteGroupBrushItem(info.fullName, &membership, &header, true)
-        } catch {
-            membership := "unknown"
-        }
-        if (membership = "missing")
-            throw Error("The brush for this Sticky was not found in Favorites > "
-                . FavoritesTargetGroup . ". You can delete this Sticky.")
-        if (membership != "found" || !item)
-            throw Error("Could not check Favorites > " . FavoritesTargetGroup . ".")
-    }
-
-    if (!SelectStickyBrushItem(item, 500)) {
-        ; A closed group keeps its items in the UIA tree (hidden), so verify selection
-        ; and refresh after opening it before retrying.
-        item := SelectFavoriteBrushByOpeningGroup(info.fullName)
-        if (!item)
-            throw Error("Could not select the brush in Favorites > " . FavoritesTargetGroup . ".")
-    }
-
-    ; Remember the element and its Sticky group list for the next recalls.
-    StickyItemCache[wanted] := item
-    if (LastFavoriteGroupList)
-        StickyListCache := LastFavoriteGroupList
-    StickyCategoryPanelCache := favoritePanel
-    StickyGroupHeaderCache := header
-}
-
-IsFavoriteTabSelected()
-{
-    if (!GetFavoriteTabElements(&favoriteTab, &recentTab))
-        return false
-
-    try {
-        return favoriteTab.TogglePattern.CurrentToggleState = 1
-            && recentTab.TogglePattern.CurrentToggleState = 0
-    } catch {
-        return false
-    }
-}
-
-EnsureFavoriteTabSelected()
-{
-    if (!GetFavoriteTabElements(&favoriteTab, &recentTab))
-        return false
-
-    try {
-        ; Fast path: already in the right state, nothing to click or wait for.
-        if (favoriteTab.TogglePattern.CurrentToggleState = 1
-            && recentTab.TogglePattern.CurrentToggleState = 0)
-            return 1                       ; already on Favorites: nothing changed
-    } catch {
-    }
-
-    try {
-        ; These two UIA checkboxes control separate Favorite and Recent views.
-        ; Turn Recent off before enabling Favorite so the displayed list changes.
-        recentState := recentTab.TogglePattern.CurrentToggleState
-        if (recentState != 0) {
-            recentTab.Click()
-            ; Rebelle may switch to Favorites by itself once Recent is off, and the toggle
-            ; state is read back with a delay. Clicking Favorite on that stale reading would
-            ; toggle it off again and fall back to Recent: give it a moment first.
-            start := A_TickCount
-            while (A_TickCount - start < 200
-                && favoriteTab.TogglePattern.CurrentToggleState != 1)
-                Sleep 10
-        }
-
-        if (favoriteTab.TogglePattern.CurrentToggleState != 1)
-            favoriteTab.Click()
-
-        start := A_TickCount
-        while (A_TickCount - start < 500) {
-            if (favoriteTab.TogglePattern.CurrentToggleState = 1
-                && recentTab.TogglePattern.CurrentToggleState = 0)
-                return 2                   ; switched to Favorites
-            Sleep 20
-        }
-    } catch {
-    }
-    return false
-}
-
-GetFavoriteTabElements(&favoriteTab, &recentTab)
-{
-    global FavoriteTabCache, RecentTabCache, FavoriteTabsWindowSig
-
-    sig := GetRebelleWindowSig()
-    if (sig != FavoriteTabsWindowSig) {
-        FavoriteTabCache := ""
-        RecentTabCache := ""
-        FavoriteTabsWindowSig := sig
-    }
-
-    if (!IsUiaElementAlive(FavoriteTabCache)
-        || !IsUiaElementAlive(RecentTabCache)) {
-        FavoriteTabCache := ""
-        RecentTabCache := ""
-
-        panelId := GetBrushCategoryPanelId("FAVORITE")
-        favoriteTabId := panelId . ".frameBrushPresets.buttonShowFavoriteBrushes"
-        recentTabId := panelId . ".frameBrushPresets.buttonShowBrushHistory"
-        FavoriteTabCache := FindRebelleElement({AutomationId: favoriteTabId})
-        RecentTabCache := FindRebelleElement({AutomationId: recentTabId})
-    }
-
-    favoriteTab := FavoriteTabCache
-    recentTab := RecentTabCache
-    return !!favoriteTab && !!recentTab
-}
-
-IsFavoriteStickyHeaderValid(header)
-{
-    global FavoritesTargetGroup
-
-    if (!header || !IsUiaElementAlive(header))
-        return false
-    try {
-        return NormalizeBrushName(header.Name) = NormalizeBrushName(FavoritesTargetGroup)
-    } catch {
-        return false
-    }
-}
-
-GetFavoriteGroupOpenStateByHeight(header)
-{
-    if (!IsFavoriteStickyHeaderValid(header))
-        return -1
-
-    try {
-        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
-        if (!list)
-            return -1
-        rect := list.Location
-        if (!IsNumber(rect.h))
-            return -1
-        return rect.h > 0 ? 1 : 0
-    } catch {
-    }
-    return -1
-}
-
-; Opens Sticky only when its list has no visible height.
-EnsureFavoriteGroupOpen(header)
-{
-    categoryId := GetBrushCategoryPanelId("FAVORITE")
-    state := GetFavoriteGroupOpenStateByHeight(header)
-    if (state = 1)
-        return 1
-
-    start := A_TickCount
-    freshHeader := ""
-    state := -1
-    while (A_TickCount - start < 300) {
-        box := GetFavoritesBox(categoryId)
-        freshHeader := box ? FindFavoriteGroupHeader(box) : ""
-        state := freshHeader ? GetFavoriteGroupOpenStateByHeight(freshHeader) : -1
-        if (state = 1)
-            return 1
-        if (state = 0)
-            break
-        Sleep 25
-    }
-    if (state != 0)
-        throw Error("Could not confirm the Sticky group is closed.")
-
-    ToggleFavoriteGroup(freshHeader)
-    start := A_TickCount
-    while (A_TickCount - start < 700) {
-        box := GetFavoritesBox(categoryId)
-        freshHeader := box ? FindFavoriteGroupHeader(box) : ""
-        if (freshHeader && GetFavoriteGroupOpenStateByHeight(freshHeader) = 1)
-            return 2
-        Sleep 25
-    }
-    throw Error("Favorites Sticky group did not open.")
-}
-
-; Opens Favorites > Sticky before a deletion selection.
-EnsureFavoriteStickyGroupOpen(&headerOut)
-{
-    global FavoritesTargetGroup, StickyGroupHeaderCache
-
-    headerOut := ""
-    if (!EnsureBrushCategoryVisible("FAVORITE", &panel))
-        throw Error("Could not open the Favorite brush category.")
-
-    tabResult := EnsureFavoriteTabSelected()
-    if (!tabResult)
-        throw Error("Could not open the Favorite tab.")
-    if (tabResult = 2)
-        Sleep 120
-
-    categoryId := GetBrushCategoryPanelId("FAVORITE")
-    box := GetFavoritesBox(categoryId)
-    header := box ? FindFavoriteGroupHeader(box) : ""
-    if (!header)
-        throw Error("Favorites group '" . FavoritesTargetGroup . "' was not found.")
-
-    EnsureFavoriteGroupOpen(header)
-    box := GetFavoritesBox(categoryId)
-    headerOut := box ? FindFavoriteGroupHeader(box) : ""
-    if (!headerOut)
-        throw Error("Favorites group '" . FavoritesTargetGroup . "' was lost after opening it.")
-    StickyGroupHeaderCache := headerOut
-    return true
-}
-
-EnsureBrushCategoryVisible(category, &categoryPanel)
-{
-    categoryId := GetBrushCategoryPanelId(category)
-    categoryPanel := FindBrushCategoryPanel(categoryId)
-    if (categoryPanel && IsUiaElementAlive(categoryPanel))
-        return true
-
-    if (TrySwitchCategoryByShortcut(category, categoryId, &categoryPanel))
-        return true
-
-    buttonId := GetBrushCategoryButtonId(category)
-    if (buttonId = "")
-        return false
-    categoryButton := FindRebelleElement({AutomationId: buttonId})
-    if (!categoryButton)
-        return false
-    categoryButton.Click()
-
-    Loop 60 {
-        categoryPanel := FindBrushCategoryPanel(categoryId)
-        if (categoryPanel && IsUiaElementAlive(categoryPanel))
-            return true
-        Sleep 30
-    }
-    return false
-}
-
 RecallStickyBrush(key, hwnd, forceBrushSelect := false, colorOverride := "")
 {
     global StickyBrushInfo, StickyColors, StickyBrushValues, ActiveStickyKey
@@ -2539,301 +1470,6 @@ SafeMapDelete(m, key)
         m.Delete(key)
 }
 
-IsUiaElementAlive(el)
-{
-    if (!el)
-        return false
-    try {
-        return !el.IsOffscreen
-    } catch {
-        return false
-    }
-}
-
-GetCachedElement(cacheKey)
-{
-    global BrushUiaCache
-
-    if (!BrushUiaCache.Has(cacheKey))
-        return ""
-    el := BrushUiaCache[cacheKey]
-    if (IsUiaElementAlive(el))
-        return el
-    BrushUiaCache.Delete(cacheKey)
-    return ""
-}
-
-GetCachedBrushItem(cacheKey, name)
-{
-    global BrushUiaCache
-
-    el := GetCachedElement(cacheKey)
-    if (!el)
-        return ""
-    try {
-        if (StrLower(Trim(el.Name)) = StrLower(name))
-            return el
-    } catch {
-    }
-    BrushUiaCache.Delete(cacheKey)
-    return ""
-}
-
-GetBrushCategoryPanelId(category)
-{
-    return "MainWindow.DockBrushes.PanelBrushPresets.frameToolSettings.FRAME_" . category
-}
-
-TrySwitchCategoryByShortcut(category, categoryId, &panel)
-{
-    global CategoryShortcuts
-
-    panel := ""
-    label := StrLower(GetStickyPickerCategoryLabel(category))
-    if (!CategoryShortcuts.Has(label))
-        return false
-    if (IsTextFieldFocused())
-        return false
-
-    Send CategoryShortcuts[label]
-    start := A_TickCount
-    while (A_TickCount - start < 800) {
-        found := FindBrushCategoryPanel(categoryId)
-        if (found && IsUiaElementAlive(found)) {
-            panel := found
-            return true
-        }
-        Sleep 20
-    }
-    return false
-}
-
-IsTextFieldFocused()
-{
-    try {
-        el := UIA.GetFocusedElement()
-        return el && el.Type = 50004
-    } catch {
-        return false
-    }
-}
-
-WaitUiaElementSettled(el, timeoutMs := 500)
-{
-    start := A_TickCount
-    prev := ""
-    Loop {
-        cur := ""
-        try {
-            if (!el.IsOffscreen) {
-                r := el.BoundingRectangle
-                if (r.r > r.l && r.b > r.t)
-                    cur := r.l . "," . r.t . "," . r.r . "," . r.b
-            }
-        }
-        if (cur != "" && cur = prev)
-            return true
-        prev := cur
-        if (A_TickCount - start >= timeoutMs)
-            return false
-        Sleep 40
-    }
-}
-
-IsBrushSelected(el)
-{
-    try {
-        return el.SelectionItemPattern.IsSelected
-    } catch {
-        return false
-    }
-}
-
-SelectStickyBrushItem(item, timeoutMs)
-{
-    if (IsPhysicalLButtonDown())
-        throw Error("Refusing to select a brush while the mouse button is down.")
-    item.Click("left", 1, "", "", false, 0)
-    return WaitBrushSelected(item, timeoutMs)
-}
-
-WaitBrushSelected(el, timeoutMs)
-{
-    start := A_TickCount
-    Loop {
-        if (IsBrushSelected(el))
-            return true
-        if (A_TickCount - start >= timeoutMs)
-            return false
-        Sleep 15
-    }
-}
-
-PerformUiaActionWithoutMouse(el, actionDescription)
-{
-    if (!el.Click())
-        throw Error("UI Automation could not " . actionDescription . " without mouse input.")
-}
-
-SelectBrush(info, key, activateWithMouse := false, knownPanel := "")
-{
-    global BrushUiaCache, CategorySwitched
-
-    panelKey := "panel|" . info.category
-    itemKey := "item|" . key
-    buttonId := GetBrushCategoryButtonId(info.category)
-    buttonKey := "btn|" . buttonId
-
-    hadCache := BrushUiaCache.Has(panelKey) || BrushUiaCache.Has(itemKey)
-        || BrushUiaCache.Has(buttonKey)
-    CategorySwitched := false
-    try {
-        SelectBrushOnce(info, key, activateWithMouse, knownPanel)
-        return
-    } catch as err {
-        if (!hadCache)
-            throw err
-    }
-
-    SafeMapDelete(BrushUiaCache, panelKey)
-    SafeMapDelete(BrushUiaCache, itemKey)
-    SafeMapDelete(BrushUiaCache, buttonKey)
-    CategorySwitched := false
-    SelectBrushOnce(info, key, activateWithMouse)
-}
-
-SelectBrushOnce(info, key, activateWithMouse := false, knownPanel := "")
-{
-    global BrushUiaCache, CategorySwitched, CachedBrushInfo
-    global FavoritesTargetGroup
-
-    categoryId := GetBrushCategoryPanelId(info.category)
-    panelKey := "panel|" . info.category
-    itemKey := "item|" . key
-
-    currentCategory := IsObject(CachedBrushInfo) ? CachedBrushInfo.category : ""
-    categoryPanel := ""
-    if (currentCategory = info.category)
-        categoryPanel := GetCachedElement(panelKey)
-    else {
-        SafeMapDelete(BrushUiaCache, panelKey)
-        SafeMapDelete(BrushUiaCache, itemKey)
-    }
-    if (!categoryPanel && knownPanel && IsUiaElementAlive(knownPanel))
-        categoryPanel := knownPanel
-    if (!categoryPanel)
-        categoryPanel := FindBrushCategoryPanel(categoryId)
-
-    if (!categoryPanel && TrySwitchCategoryByShortcut(info.category, categoryId, &categoryPanel)) {
-        CategorySwitched := true
-    }
-    if (!categoryPanel) {
-        buttonId := GetBrushCategoryButtonId(info.category)
-        if (buttonId = "")
-            throw Error("Cannot switch to brush category: " . info.category)
-        buttonKey := "btn|" . buttonId
-        categoryButton := GetCachedElement(buttonKey)
-        if (!categoryButton) {
-            categoryButton := FindRebelleElement({AutomationId: buttonId})
-            if (!categoryButton)
-                throw Error("Brush category button was not found: " . buttonId)
-            BrushUiaCache[buttonKey] := categoryButton
-        }
-        PerformUiaActionWithoutMouse(categoryButton, "switch brush category")
-        CategorySwitched := true
-
-        Loop 60 {
-            categoryPanel := FindBrushCategoryPanel(categoryId)
-            if (categoryPanel && IsUiaElementAlive(categoryPanel))
-                break
-            Sleep 30
-        }
-    }
-    if (!categoryPanel)
-        throw Error("Brush category panel was not found: " . info.category)
-
-    if (info.group != "") {
-        if (StrLower(info.category) != "favorite"
-            || NormalizeBrushName(info.group) != NormalizeBrushName(FavoritesTargetGroup))
-            throw Error("Unexpected brush group for Favorites selection: " . info.group)
-
-        groupHeader := categoryPanel.FindFirst({Name: info.group, Type: "Text"})
-        if (!groupHeader)
-            throw Error("Brush group was not found: " . info.group)
-        openResult := EnsureFavoriteGroupOpen(groupHeader)
-
-        ; Already open (1): the panel is unchanged. Only re-read it after we opened the group.
-        if (openResult != 1 || !IsUiaElementAlive(categoryPanel))
-            categoryPanel := FindBrushCategoryPanel(categoryId)
-        if (!categoryPanel)
-            throw Error("Favorites panel disappeared after opening Sticky.")
-        SafeMapDelete(BrushUiaCache, itemKey)
-    }
-    BrushUiaCache[panelKey] := categoryPanel
-
-    if (CategorySwitched)
-        SafeMapDelete(BrushUiaCache, itemKey)
-    brush := GetCachedBrushItem(itemKey, info.name)
-    if (!brush)
-        brush := FindBrushListItem(categoryPanel, info.name)
-    if (brush && CategorySwitched)
-        WaitUiaElementSettled(brush, 500)
-    if (brush && (activateWithMouse || !IsBrushSelected(brush)))
-        SelectBrushItem(brush, activateWithMouse, 250)
-
-    if (!brush)
-        throw Error("Brush was not found in the category: " . info.name)
-
-    if (!IsBrushSelected(brush)) {
-        SelectBrushItem(brush, activateWithMouse, 400)
-    }
-    if (!IsBrushSelected(brush))
-        throw Error("Rebelle did not select the brush.")
-
-    BrushUiaCache[itemKey] := brush
-    return brush
-}
-
-SelectBrushItem(brush, activateWithMouse, timeoutMs)
-{
-    if (activateWithMouse)
-        brush.Click("left", 1, "", "", false, 0)
-    else
-        PerformUiaActionWithoutMouse(brush, "select brush")
-    return WaitBrushSelected(brush, timeoutMs)
-}
-
-SetPropsElementsForCategory(category)
-{
-    global WaterEl, OpacityEl, LastToolId, PropsElCache, CategorySwitched
-
-    if (!CategorySwitched && PropsElCache.Has(category)) {
-        cached := PropsElCache[category]
-        if ((cached.water ? IsUiaElementAlive(cached.water) : CategoryHasNoWater(category))
-            && IsUiaElementAlive(cached.opacity)) {
-            WaterEl := cached.water
-            OpacityEl := cached.opacity
-            LastToolId := cached.toolId
-            return
-        }
-    }
-    SafeMapDelete(PropsElCache, category)
-
-    suffix := "_" . category
-    Loop 20 {
-        WaterEl := ""
-        OpacityEl := ""
-        if (EnsurePropsElements() && OpacityEl
-            && SubStr(LastToolId, -StrLen(suffix)) = suffix
-            && (WaterEl || CategoryHasNoWater(category))) {
-            PropsElCache[category] := {water: WaterEl, opacity: OpacityEl, toolId: LastToolId}
-            return
-        }
-        Sleep 50
-    }
-    EnsurePropsElements()
-}
-
 StickyTileMouseDown(wParam, lParam, msg, hwnd)
 {
     global StickyTileControls, StickyTileMouseKey, StickyTilePendingAction
@@ -2843,7 +1479,7 @@ StickyTileMouseDown(wParam, lParam, msg, hwnd)
     global StickyDisplayMode, StickyGlobalTileKey, StickyColors
     global MiniTilePadGesture, MiniTilePadGestureSerial
 
-    if (BigStickyHwndKeys.Has(hwnd) || BigStickyLabels.Has(hwnd) || IsBigStickyCommandWindow(hwnd)) {
+    if (BigStickyHwndKeys.Has(hwnd) || BigStickyLabels.Has(hwnd) || IsCommandStripWindow(hwnd)) {
         BigStickyMouseDown(hwnd, lParam)
         return 0
     }
@@ -2867,25 +1503,11 @@ StickyTileMouseDown(wParam, lParam, msg, hwnd)
     StickyTilePendingAction := "select"
     DllCall("SetCapture", "Ptr", hwnd)
 
-    modifier := GetStickyTileModifier()
-    if (modifier != "") {
-        doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
-        if (StickyTileLastModifiedKey = key && StickyTileLastModifier = modifier
-            && A_TickCount - StickyTileLastModifiedTick <= doubleClickTime) {
-            if (modifier = "Alt")
-                CancelPendingPipette()              ; Alt + double click = delete, not a pipette
-            StickyTilePendingAction := GetStickyTileActionForModifier(modifier)
-            StickyTileLastModifiedKey := ""
-            StickyTileLastModifier := ""
-            StickyTileLastModifiedTick := 0
-        } else {
-            StickyTilePendingAction := "ignore"
-            StickyTileLastModifiedKey := key
-            StickyTileLastModifier := modifier
-            StickyTileLastModifiedTick := A_TickCount
-            if (modifier = "Alt")
-                SchedulePipette(key)                ; Alt + click: pipette, unless a second click follows
-        }
+    if GetKeyState("Alt", "P") {
+        ; Ctrl + Alt + click = delete (applied on release). Alt + click = pipette: the tile's color only.
+        StickyTilePendingAction := GetKeyState("Ctrl", "P") ? "delete" : "ignore"
+        if (StickyTilePendingAction = "ignore")
+            StartPipette(GetStickySourceColor(key))
         return 0
     }
 
@@ -2909,9 +1531,7 @@ StickyTileMouseDown(wParam, lParam, msg, hwnd)
             startY: y,
             startedTick: A_TickCount,
             phase: "pending",
-            released: false,
-            previewReady: false,
-            finishScheduled: false
+            released: false
         }
         SetTimer TrackMiniTilePadGesture, 0
         SetTimer TrackMiniTilePadGesture, 20
@@ -2925,18 +1545,6 @@ TrackMiniTilePadGesture()
     gesture := MiniTilePadGesture
     if (!IsObject(gesture)) {
         SetTimer TrackMiniTilePadGesture, 0
-        return
-    }
-    if (gesture.phase = "activating") {
-        if (!IsPhysicalLButtonDown() && !gesture.released) {
-            gesture.released := true
-            MouseGetPos &releaseX, &releaseY
-            gesture.releaseX := releaseX
-            gesture.releaseY := releaseY
-            QueueMiniTilePadGestureFinish(gesture, releaseX, releaseY)
-        }
-        if (gesture.released)
-            SetTimer TrackMiniTilePadGesture, 0
         return
     }
     if (gesture.phase != "pending") {
@@ -2976,28 +1584,22 @@ BeginMiniTilePadGesture(gesture)
 
 ActivateMiniTilePadGesture(gesture)
 {
-    global StickyDisplayMode, StickyColors
-    global StickyGlobalTileKey, MiniPadVisible, MiniPadSourceKey
-    global XYGestureActive, PendingValid
-    global XYGestureMiniTileRelative, XYGestureMiniTileStartX, XYGestureMiniTileStartY
-    global XYGestureMiniTileStartWater, XYGestureMiniTileStartOpacity
-    global XYShiftLockActive, XYShiftLockAxis, MiniTilePadGesture
+    global StickyDisplayMode, StickyColors, MiniPadVisible, MiniPadSourceKey, ActiveStickyKey
+    global MiniTilePadGesture, StickyTileMouseKey, StickyTilePendingAction
+    global BigStickyGestureKey, BigStickyGesturePendingSelect, BigStickyGestureMoved, BigStickyGestureOnPad
+    global BigStickyGestureStartX, BigStickyGestureStartY, BigStickyGrabOffsetX, BigStickyGrabOffsetY
+    global BigStickyGestureColor, BigShiftActive, BigStickyGestureRamped
 
     key := gesture.key
     if (!IsObject(MiniTilePadGesture) || MiniTilePadGesture.token != gesture.token)
         return
-    gesture.phase := "previewing"
-    gesture.previewReady := false
     SetTimer TrackMiniTilePadGesture, 0
     try {
         if (StickyDisplayMode != "Mini" || !StickyColors.Has(key)) {
             CancelMiniTilePadGesturePreview(gesture)
             return
         }
-
         gesture.previousSourceKey := MiniPadSourceKey
-        XYGestureMiniTileRelative := true
-        XYGestureActive := true
         SetMiniPadSource(key)
         RefreshStickyTileRow()
         if (!MiniPadVisible || MiniPadSourceKey != key) {
@@ -3005,121 +1607,48 @@ ActivateMiniTilePadGesture(gesture)
             return
         }
         MoveDotToPad(true)
-
-        GetMiniPadValues(&padColor, &water, &opacity)
-        XYGestureMiniTileStartWater := water > 0 ? water : 50
-        XYGestureMiniTileStartOpacity := Max(1, Min(100, Integer(opacity)))
-        XYGestureMiniTileStartX := gesture.startX
-        XYGestureMiniTileStartY := gesture.startY
-        PendingValid := false
-        XYShiftLockActive := false
-        XYShiftLockAxis := ""
         if (gesture.released || !IsPhysicalLButtonDown()) {
-            gesture.previewReady := true
-            QueueMiniTilePadGestureFinish(gesture)
+            ; released before the pad was ready: a plain tile click
+            MiniTilePadGesture := ""
+            targetHwnd := gesture.targetHwnd
+            SetTimer (*) => RecallStickyBrush(key, targetHwnd), -1
             return
         }
-        ShowXYPadDragGuard()
-        if (gesture.released || !IsPhysicalLButtonDown()) {
-            gesture.previewReady := true
-            QueueMiniTilePadGestureFinish(gesture)
+        dot := GetBigPadDot(key)
+        if (!IsObject(dot)) {
+            CancelMiniTilePadGesturePreview(gesture, "Mini pad is not ready for this tile.")
             return
         }
-        SetTimer TrackXYGesture, 0
-        SetTimer TrackXYGesture, 20
-        gesture.previewReady := true
-        if (gesture.released || !IsPhysicalLButtonDown())
-            QueueMiniTilePadGestureFinish(gesture)
+        ; The press now belongs to the Big pad gesture: same engine as a drag started on the pad dot. The grab
+        ; offset keeps the dot where it is (the drag is relative to the press point on the tile); an inactive
+        ; Sticky keeps the dragged values, then is selected on release (the recall writes them into the brush).
+        StickyTileMouseKey := "", StickyTilePendingAction := ""
+        BigStickyGestureKey := key
+        BigStickyGesturePendingSelect := (key != ActiveStickyKey) ? "selectdrag" : false
+        BigStickyGestureMoved := false, BigStickyGestureRamped := false
+        BigStickyGestureOnPad := false
+        BigStickyGestureStartX := gesture.startX, BigStickyGestureStartY := gesture.startY
+        BigStickyGrabOffsetX := gesture.startX - dot.centerX
+        BigStickyGrabOffsetY := gesture.startY - dot.centerY
+        BigStickyGestureColor := GetStickyPaletteDotColor(key)
+        BigShiftActive := false
+        MiniTilePadGesture := ""
+        SetTimer HideXYColorSquare, 0
+        ShowBigStickyDragGuard(key)
+        SetTimer TrackBigStickyGesture, 15
     } catch as err {
         CancelMiniTilePadGesturePreview(gesture)
         ShowOSD("Mini pad drag could not start:`n" . err.Message, 3500)
     }
 }
 
-QueueMiniTilePadGestureFinish(gesture, releaseX := "", releaseY := "")
-{
-    global MiniTilePadGesture
-
-    if (!IsObject(gesture) || !IsObject(MiniTilePadGesture)
-        || MiniTilePadGesture.token != gesture.token)
-        return
-    if (!gesture.HasOwnProp("releaseX") || !gesture.HasOwnProp("releaseY")) {
-        if (IsNumber(releaseX) && IsNumber(releaseY)) {
-            gesture.releaseX := releaseX
-            gesture.releaseY := releaseY
-        } else {
-            MouseGetPos &x, &y
-            gesture.releaseX := x
-            gesture.releaseY := y
-        }
-    }
-    gesture.released := true
-    gesture.phase := "released"
-    SetTimer TrackMiniTilePadGesture, 0
-    SetTimer TrackXYGesture, 0
-    if (!gesture.HasOwnProp("finishScheduled") || !gesture.finishScheduled) {
-        gesture.finishScheduled := true
-        SetTimer (*) => CompleteMiniTilePadGesture(gesture), -1
-    }
-}
-
-CompleteMiniTilePadGesture(gesture)
-{
-    global MiniTilePadGesture, StickyGlobalTileKey, StickyDisplayMode
-    global ActiveStickyKey, CachedBrushInfo, MiniPadSourceKey
-    global XYGestureActive, StickyTileMouseKey
-
-    if (!IsObject(MiniTilePadGesture) || MiniTilePadGesture.token != gesture.token)
-        return
-    if (!gesture.previewReady) {
-        SetTimer (*) => CompleteMiniTilePadGesture(gesture), -10
-        return
-    }
-    if (IsPhysicalLButtonDown() || StickyTileMouseKey != "") {
-        SetTimer (*) => CompleteMiniTilePadGesture(gesture), -10
-        return
-    }
-    if (gesture.phase != "released")
-        return
-
-    HideXYPadDragGuard()
-    gesture.phase := "committing"
-    try {
-        if (StickyDisplayMode != "Mini")
-            throw Error("Mini display mode changed during the gesture.")
-        alreadyActive := ActiveStickyKey = gesture.key && IsObject(CachedBrushInfo)
-            && GetStickyModeKey(CachedBrushInfo) = gesture.key
-        if (!alreadyActive)
-            RecallStickyBrush(gesture.key, gesture.targetHwnd)
-        if (ActiveStickyKey != gesture.key || !IsObject(CachedBrushInfo)
-            || GetStickyModeKey(CachedBrushInfo) != gesture.key
-            || MiniPadSourceKey != gesture.key)
-            throw Error("The Sticky brush could not be activated.")
-
-        XYGestureActive := true
-        FinishXYGesture({x: gesture.releaseX, y: gesture.releaseY})
-        gesture.phase := "complete"
-        MiniTilePadGesture := ""
-    } catch as err {
-        CancelMiniTilePadGesturePreview(gesture)
-        ShowOSD("Mini pad drag could not be completed:`n" . err.Message, 3500)
-    }
-}
-
+; The press ended (or the pad could not be prepared) before the drag took over: the previous pad is restored.
 CancelMiniTilePadGesturePreview(gesture, message := "")
 {
-    global MiniTilePadGesture, XYGestureActive, PendingValid
-    global XYGestureMiniTileRelative, XYShiftLockActive, XYShiftLockAxis
-    global StickyDisplayMode
+    global MiniTilePadGesture, StickyDisplayMode
 
-    XYGestureActive := false
-    PendingValid := false
-    XYGestureMiniTileRelative := false
-    XYShiftLockActive := false
-    XYShiftLockAxis := ""
     SetTimer TrackMiniTilePadGesture, 0
-    SetTimer TrackXYGesture, 0
-    HideXYPadDragGuard()
+    HideBigStickyDragGuard()
     HideXYColorSquare()
     if (gesture.HasOwnProp("previousSourceKey")) {
         SetMiniPadSource(gesture.previousSourceKey)
@@ -3135,56 +1664,21 @@ CancelMiniTilePadGesturePreview(gesture, message := "")
 
 StickyTileMouseDoubleClick(wParam, lParam, msg, hwnd)
 {
-    global StickyTileControls, StickyTileMouseKey, StickyTilePendingAction
-    global StickyTileLastModifiedKey, StickyTileLastModifier, StickyTileLastModifiedTick
-    global BigStickyHwndKeys, BigStickyLabels, BigStickyGestureKey, BigStickyGesturePendingSelect
-    global BigStickyLastModifiedKey, BigStickyLastModifier, BigStickyLastModifiedTick
+    global StickyTileControls, BigStickyHwndKeys, BigStickyLabels
 
+    ; Windows sends a fast second click as a double click: handle it like a normal press.
     if (BigStickyHwndKeys.Has(hwnd) || BigStickyLabels.Has(hwnd)) {
-        key := BigStickyHwndKeys.Has(hwnd) ? BigStickyHwndKeys[hwnd] : BigStickyLabels[hwnd]
-        modifier := GetStickyTileModifier()
-        doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
-        if (modifier != "" && BigStickyLastModifiedKey = key
-            && BigStickyLastModifier = modifier
-            && A_TickCount - BigStickyLastModifiedTick <= doubleClickTime) {
-            if (modifier = "Alt")
-                CancelPendingPipette()              ; Alt + double click = delete, not a pipette
-            BigStickyGestureKey := key
-            BigStickyGesturePendingSelect := GetStickyTileActionForModifier(modifier)
-            BigStickyLastModifiedKey := "", BigStickyLastModifier := ""
-            BigStickyLastModifiedTick := 0
-            DllCall("SetCapture", "Ptr", hwnd)
-            return 0
-        }
+        ; Big: only when a modifier decides the gesture (Shift = influence, Ctrl + Alt = delete)
+        if (GetKeyState("Shift", "P") || GetKeyState("Alt", "P"))
+            return StickyTileMouseDown(wParam, lParam, msg, hwnd)
         return
     }
-
     if (!StickyTileControls.Has(hwnd))
         return
-
-    modifier := GetStickyTileModifier()
-    if (modifier = "") {
-        ; Fast second click of "click then click-drag": Windows sends it as a double click.
-        ; Handle it like a normal press so the pad gesture and its drag guard start (pen would paint otherwise).
-        return StickyTileMouseDown(wParam, lParam, msg, hwnd)
-    }
-
-    key := StickyTileControls[hwnd]
-    doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
-    if (StickyTileLastModifiedKey != key || StickyTileLastModifier != modifier
-        || A_TickCount - StickyTileLastModifiedTick > doubleClickTime)
-        return
-
-    if (modifier = "Alt")
-        CancelPendingPipette()                      ; Alt + double click = delete, not a pipette
-    StickyTileMouseKey := key
-    StickyTilePendingAction := GetStickyTileActionForModifier(modifier)
-    StickyTileLastModifiedKey := ""
-    StickyTileLastModifier := ""
-    StickyTileLastModifiedTick := 0
-    DllCall("SetCapture", "Ptr", hwnd)
-    return 0
+    ; Also keeps the pad gesture and its drag guard working (pen would paint otherwise).
+    return StickyTileMouseDown(wParam, lParam, msg, hwnd)
 }
+
 
 ; Sticky key under a palette control: a color tile, or the brush name written above its tiles.
 GetStickyHoverKeyFromControl(hwnd)
@@ -3205,11 +1699,7 @@ StickyTileMouseMove(wParam, lParam, msg, hwnd)
     global StickyTileControls, StickyTileHoverKey, StickyTileHoverTipVisible
     global BigStickyHwndKeys, BigStickyLabels
 
-    if (BigStickyHwndKeys.Has(hwnd) || BigStickyLabels.Has(hwnd) || IsBigStickyCommandWindow(hwnd)) {
-        BigStickyMouseMove(hwnd)
-        return
-    }
-    if (IsMiniPadCmdWindow(hwnd)) {
+    if (BigStickyHwndKeys.Has(hwnd) || BigStickyLabels.Has(hwnd) || IsCommandStripWindow(hwnd)) {
         BigStickyMouseMove(hwnd)
         return
     }
@@ -3328,24 +1818,6 @@ TrackStickyTileHover()
     }
 }
 
-GetStickyTileModifier()
-{
-    if GetKeyState("Alt", "P")
-        return "Alt"
-    if GetKeyState("Shift", "P")
-        return "Shift"
-    return ""
-}
-
-GetStickyTileActionForModifier(modifier)
-{
-    if (modifier = "Alt")
-        return "delete"
-    if (modifier = "Shift")
-        return "update"
-    return "edit"
-}
-
 StickyTileMouseUp(wParam, lParam, msg, hwnd)
 {
     global StickyTileMouseKey, StickyTilePendingAction, StickyTileMoveActive
@@ -3362,23 +1834,10 @@ StickyTileMouseUp(wParam, lParam, msg, hwnd)
     key := StickyTileMouseKey
     action := StickyTilePendingAction
     if (IsObject(MiniTilePadGesture) && MiniTilePadGesture.key = key) {
-        if (MiniTilePadGesture.phase = "pending") {
-            MiniTilePadGesture.released := true
-            MiniTilePadGesture.phase := "cancelled"
+        MiniTilePadGesture.released := true
+        if (MiniTilePadGesture.phase = "pending") {         ; a tap: no drag started
             MiniTilePadGesture := ""
             SetTimer TrackMiniTilePadGesture, 0
-        } else if (MiniTilePadGesture.phase = "activating"
-            || MiniTilePadGesture.phase = "previewing"
-            || MiniTilePadGesture.phase = "released") {
-            MiniTilePadGesture.released := true
-            if (!MiniTilePadGesture.HasOwnProp("releaseX")
-                || !MiniTilePadGesture.HasOwnProp("releaseY")) {
-                MouseGetPos &releaseX, &releaseY
-                MiniTilePadGesture.releaseX := releaseX
-                MiniTilePadGesture.releaseY := releaseY
-            }
-            QueueMiniTilePadGestureFinish(MiniTilePadGesture
-                , MiniTilePadGesture.releaseX, MiniTilePadGesture.releaseY)
         }
     }
     StickyTileMouseKey := ""
@@ -3554,36 +2013,6 @@ UpdateSelectedStickyFromCurrent(key)
     ShowOSD("Sticky updated: " . StickyBrushInfo[key].name, 1500)
 }
 
-ApplyGlobalColor(color)
-{
-    global HexEl, PureColor, GlobalWater, GlobalOpacity
-
-    if (!RegExMatch(color, "i)^[0-9a-f]{6}$")) {
-        ShowOSD("Global color is unavailable.", 2500)
-        return false
-    }
-    EnsureHexElement()
-    if (!HexEl) {
-        ShowOSD("Global color not applied: HEX field unavailable.", 3000)
-        return false
-    }
-    try {
-        HexEl.Value := color
-    } catch as err {
-        HexEl := ""
-        ShowOSD("Global color not applied: " . err.Message, 3500)
-        return false
-    }
-    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
-        ShowOSD("Global color update could not be confirmed.", 3000)
-        return false
-    }
-    PureColor := color
-    EnsurePropsElements()
-    WriteBrushValues(GlobalWater, GlobalOpacity, false)
-    return true
-}
-
 BeginStickyTileMove()
 {
     global StickyTileMoveActive, StickyTileMoveStartX, StickyTileMoveStartY
@@ -3624,7 +2053,7 @@ FinishStickyTileMove()
     SetTimer TrackStickyTileMove, 0
     SaveStickyPresets()
 }
-; Alt + double click: removes the pad locally. Deleting the last pad of a brush leaves that brush
+; Ctrl + Alt + click: removes the pad locally. Deleting the last pad of a brush leaves that brush
 ; in Favorites > Sticky, so it is counted; every StickyOrphanReminderStep of them, remind the user.
 DeleteStickyPadLocal(key)
 {
@@ -3867,65 +2296,6 @@ ResetStickyOrphanCount(remaining)
     SaveStickyPresets()
 }
 
-; True when el, or one of its ancestors, has this AutomationId.
-UiaHasAncestorId(el, automationId)
-{
-    try {
-        Loop 20 {
-            if (!el)
-                return false
-            if (el.AutomationId = automationId)
-                return true
-            el := el.Parent
-        }
-    } catch {
-    }
-    return false
-}
-
-; Last check before Ctrl+Backspace, which deletes what is selected in the list that has the keyboard focus.
-; Everything must point at Favorites: the brushes to delete are selected and inside the Favorites panel (never a
-; brush of its original category), Favorites (not Recent) is the displayed view, and the keyboard focus is inside
-; the Favorites panel. At the slightest doubt nothing is deleted.
-CanSendBrushDelete(items, &reason, source := "")
-{
-    global NavWinExe
-
-    reason := ""
-    if (!WinActive("ahk_group " . NavWinExe)) {
-        reason := "Rebelle is not active"
-        return false
-    }
-    favoriteId := GetBrushCategoryPanelId("FAVORITE")
-    for item in items {
-        if (!IsUiaElementAlive(item) || !IsBrushSelected(item)) {
-            reason := "a brush is not selected in Favorites"
-            return false
-        }
-        if (!UiaHasAncestorId(item, favoriteId)) {
-            reason := "a brush is not in the Favorites panel"
-            return false
-        }
-    }
-    try {
-        if (GetFavoriteTabElements(&favoriteTab, &recentTab)
-            && (favoriteTab.TogglePattern.CurrentToggleState != 1
-                || recentTab.TogglePattern.CurrentToggleState != 0)) {
-            reason := "Favorites is not the displayed view"
-            return false
-        }
-    } catch {
-    }
-    focused := ""
-    try focused := UIA.GetFocusedElement()
-    focusInFavorites := focused && UiaHasAncestorId(focused, favoriteId)
-    if (!focusInFavorites) {
-        reason := "the keyboard focus is not in Favorites"
-        return false
-    }
-    return true
-}
-
 ; Confirms removal with repeated fresh searches of Favorites > Sticky.
 WaitForStickyFavoriteRemoval(brushName, timeoutMs, &status)
 {
@@ -3962,36 +2332,6 @@ WaitForRebelleConfirmation(mainHwnd, expectedNames, timeoutMs)
         Sleep 50
     }
     return 0
-}
-
-IsRebelleDeleteConfirmation(hwnd, expectedPid, expectedNames)
-{
-    try {
-        if (WinGetPID("ahk_id " . hwnd) != expectedPid)
-            return false
-
-        root := UIA.ElementFromHandle(hwnd)
-        if (root.Type != 50032 || root.AutomationId != "MainWindow.MessageBox"
-            || root.ClassName != "QMessageBox")
-            return false
-
-        label := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_label"})
-        if (!label)
-            return false
-
-        message := NormalizeBrushName(label.Name)
-        if (!expectedNames.Length)
-            return false
-        for brushName in expectedNames
-            if (!InStr(message, NormalizeBrushName(brushName)))
-                return false
-
-        buttonBox := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_buttonbox"
-            , ClassName: "QDialogButtonBox"})
-        return buttonBox && buttonBox.FindAll({Type: "Button"}).Length = 3
-    } catch {
-        return false
-    }
 }
 
 DeleteStickyTile(key, showMessage := true)
@@ -4067,42 +2407,6 @@ GetStickyTileMonitor(refHwnd)
     return {idx: monitor, l: left, t: top, r: right, b: bottom}
 }
 
-CreateBigStickySurface(key, tint, x, y, size)
-{
-    ; x, y, size describe the PAD. Its window is larger by `margin` pixels on every side (room for
-    ; the drop shadow, see PadRender.ahk): surface.x / surface.y / surface.size stay those of the
-    ; pad, so every position and mouse calculation of the script is unchanged.
-    margin := PadShadowMargin(size)
-    win := size + 2 * margin
-    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
-    g.MarginX := 0, g.MarginY := 0
-    g.Show(Format("Hide x{} y{} w{} h{}", x - margin, y - margin, win, win))
-    bmi := Buffer(40, 0)
-    NumPut("UInt", 40, bmi, 0), NumPut("Int", win, bmi, 4)
-    NumPut("Int", -win, bmi, 8), NumPut("UShort", 1, bmi, 12)
-    NumPut("UShort", 32, bmi, 14), NumPut("UInt", 0, bmi, 16)
-    NumPut("UInt", win * win * 4, bmi, 20)
-    screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
-    bits := 0
-    try {
-        bitmap := DllCall("gdi32\CreateDIBSection", "Ptr", screenDC, "Ptr", bmi
-            , "UInt", 0, "Ptr*", &bits, "Ptr", 0, "UInt", 0, "Ptr")
-    } finally DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDC)
-    if !bitmap {
-        g.Destroy()
-        throw Error("Could not create Big Sticky alpha bitmap.")
-    }
-    dc := DllCall("gdi32\CreateCompatibleDC", "Ptr", 0, "Ptr")
-    oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
-    surface := {key: key, tint: "", gui: g, hwnd: g.Hwnd, dc: dc, bitmap: bitmap
-        , oldBitmap: oldBitmap, bits: bits, x: x, y: y, size: size, margin: margin, win: win}
-    if !RenderBigStickySurface(surface, tint) {
-        DestroyBigStickySurface(surface)
-        throw Error("Could not render Big Sticky alpha bitmap.")
-    }
-    return surface
-}
-
 ; Badge look: not selected = dark number on a light background,
 ; selected (active sticky) = light number on a dark background.
 SetBigStickyOrdinalStyle(key, ctrl, isActive)
@@ -4119,13 +2423,6 @@ SetBigStickyOrdinalStyle(key, ctrl, isActive)
 }
 
 ; ---- Big Sticky background --------------------------------------------------------
-NormalizeStickyBackgroundHex(value)
-{
-    value := StrUpper(Trim(String(value)))
-    value := RegExReplace(value, "^(#|0X)")
-    return RegExMatch(value, "^[0-9A-F]{6}$") ? value : "FFFFFF"
-}
-
 ; "" = transparent; otherwise the opaque RRGGBB pad background.
 GetStickyBackground()
 {
@@ -4179,12 +2476,11 @@ ApplyUiScale(percent)
     global BigStickyCommandGui, BigStickyCommandHwnd, BigStickyCommandSurface
     global BigStickyLabelGui, BigStickyLabels, BigStickyOrdinalStyle, BigStickyLabelWindows
     global BigStickyCategoryLabelControls, BigStickyOrdinalLabelControls, BigStickyBrushLabelControls
-    global XYGestureActive
 
     percent := UiClampScale(percent)
     if (percent = UiScalePercent)
         return true
-    if (XYGestureActive || IsBigStickyGestureActive())
+    if (IsBigStickyGestureActive())
         return false
 
     wasCritical := A_IsCritical
@@ -4256,13 +2552,15 @@ DestroyStickyCmdStrip(strip, surface)
 }
 
 
-
 UpdateBigStickyColor(key, color)
 {
     global BigStickyWindows, BigStickyDots, StickyColors, StickyPaletteResults, StickyInfluenceColors
     global GlobalColor, StickyGlobalTileKey, MiniGlobalPadVisible, MiniGlobalPadRect
 
-    if BigStickyWindows.Has(key) {
+    ; Big pad, or the Mini Sticky pad (served by the same functions)
+    surface := BigStickyWindows.Has(key) ? BigStickyWindows[key]
+        : (IsMiniStickyPadKey(key) ? GetBigPadSurface(key) : "")
+    if IsObject(surface) {
         old := ""
         newColor := "", influenceColor := "", paletteLayout := false
         if (key = StickyGlobalTileKey) {
@@ -4276,32 +2574,22 @@ UpdateBigStickyColor(key, color)
             influenceColor := StickyInfluenceColors.Has(key) ? StickyInfluenceColors[key] : ""
             paletteLayout := true
         }
-        surface := BigStickyWindows[key]
         if !RenderBigStickySurface(surface, old, newColor, influenceColor, paletteLayout)
             return false
     }
-    if BigStickyDots.Has(key) {
-        dot := BigStickyDots[key]
+    dot := BigStickyDots.Has(key) ? BigStickyDots[key]
+        : (IsMiniStickyPadKey(key) ? GetBigPadDot(key) : "")
+    if IsObject(dot) {
         shown := GetStickyPaletteDotColor(key)
         applied := BlendColorWithWhite(shown, dot.opacity)
         PaintDotWindow(dot.gui.Hwnd, shown, applied)
         dot.color := shown
         dot.appliedColor := applied
+        SyncMiniDotCache(dot)
     }
     if (key = StickyGlobalTileKey && MiniGlobalPadVisible)
         ShowMiniGlobalPad(MiniGlobalPadRect.l, MiniGlobalPadRect.t)
     return true
-}
-
-DestroyBigStickySurface(surface)
-{
-    try surface.gui.Hide()
-    try surface.gui.Destroy()
-    if (surface.HasOwnProp("hwnd") && DllCall("user32\IsWindow", "Ptr", surface.hwnd, "Int"))
-        DllCall("user32\DestroyWindow", "Ptr", surface.hwnd, "Int")
-    try DllCall("gdi32\SelectObject", "Ptr", surface.dc, "Ptr", surface.oldBitmap)
-    try DllCall("gdi32\DeleteObject", "Ptr", surface.bitmap)
-    try DllCall("gdi32\DeleteDC", "Ptr", surface.dc)
 }
 
 CreateBigStickyDot(entry, x, y, size)
@@ -4313,20 +2601,6 @@ CreateBigStickyDot(entry, x, y, size)
         , appliedColor: applied}
     UpdateBigStickyDot(dot, entry)
     return dot
-}
-
-NormalizeStickyHexColor(color)
-{
-    global PureColor
-
-    color := StrUpper(Trim(String(color)))
-    color := RegExReplace(color, "^(#|0X)")
-    if RegExMatch(color, "^[0-9A-F]{6}$")
-        return color
-
-    fallback := StrUpper(Trim(String(PureColor)))
-    fallback := RegExReplace(fallback, "^(#|0X)")
-    return RegExMatch(fallback, "^[0-9A-F]{6}$") ? fallback : "FFFFFF"
 }
 
 UpdateBigStickyDot(dot, entry)
@@ -4401,6 +2675,7 @@ RaiseBigStickyOverlays()
     RaiseBigStickyLabelGui()
     RaiseBigStickyDots()
     RaiseMiniGlobalOverlays()
+    RaiseMiniPadDot()
     RaiseBigStickyDragGuard()
 }
 
@@ -4554,11 +2829,15 @@ ShowBigStickyCommand()
 
 IsMouseOverBigSticky()
 {
-    global BigStickyHwndKeys, BigStickyLabels
+    global BigStickyHwndKeys, BigStickyLabels, MiniPadSurface, MiniPadVisible
     MouseGetPos(, , &windowHwnd, &controlHwnd, 2)
+    ; the Mini Sticky pad counts even when no Sticky is bound to it (its surface is then not registered)
+    if (MiniPadVisible && IsObject(MiniPadSurface)
+        && (controlHwnd = MiniPadSurface.hwnd || windowHwnd = MiniPadSurface.hwnd))
+        return true
     return BigStickyHwndKeys.Has(controlHwnd) || BigStickyLabels.Has(controlHwnd)
         || BigStickyHwndKeys.Has(windowHwnd) || BigStickyLabels.Has(windowHwnd)
-        || IsBigStickyCommandWindow(controlHwnd) || IsBigStickyCommandWindow(windowHwnd)
+        || IsCommandStripWindow(controlHwnd) || IsCommandStripWindow(windowHwnd)
 }
 
 IsBigStickyCommandWindow(hwnd)
@@ -4567,6 +2846,20 @@ IsBigStickyCommandWindow(hwnd)
     if (BigStickyCommandHwnd && hwnd = BigStickyCommandHwnd)
         return true
     return IsObject(BigStickyCommandGui) && hwnd = BigStickyCommandGui.Hwnd
+}
+
+; The number (or G) label of a Sticky / Global: a Big label control, or a Mini square.
+IsBigStickyOrdinalLabel(key, hwnd)
+{
+    global BigStickyOrdinalLabelControls, MiniPadTags
+
+    if (BigStickyOrdinalLabelControls.Has(key) && BigStickyOrdinalLabelControls[key].Hwnd = hwnd)
+        return true
+    for id, tag in MiniPadTags {
+        if (tag.gui.Hwnd = hwnd)
+            return true
+    }
+    return false
 }
 
 IsPressOnBigStickyDot(key)
@@ -4587,12 +2880,15 @@ BigStickyMouseDown(hwnd, lParam)
     global BigStickyHwndKeys, BigStickyLabels, BigStickyGestureKey
     global BigStickyGesturePendingSelect, BigStickyGestureMoved, BigStickyCommandAction
     global BigStickyGestureStartX, BigStickyGestureStartY, BigStickyGrabOffsetX, BigStickyGrabOffsetY
-    global BigStickyGestureColor, BigStickyGestureOnPad, BigInfluenceClickColor
+    global BigStickyGestureColor, BigStickyGestureOnPad, BigStickyGestureRamped
+    global PadLastClickKey, PadLastClickZone
     global BigStickyLastModifiedKey, BigStickyLastModifier, BigStickyLastModifiedTick
     global BigStickyDots, DotDiameter, DotOuterWidth
     global ActiveStickyKey, GlobalTileSelected
     global StickyGlobalTileKey, GlobalColor, StickyColors
     global BigStickyHoverTipVisible, BigStickyHoverActionTipVisible
+    global BigStickyOrdinalLabelControls
+    global StickyDisplayMode, StickyTileMouseKey, StickyTilePendingAction
 	global BigShiftActive
 
     global BigStickyMsgTick
@@ -4603,12 +2899,21 @@ BigStickyMouseDown(hwnd, lParam)
         HideBigStickyHoverTip()
     BigStickyHoverTipVisible := false, BigStickyHoverActionTipVisible := false
 
-    if GetKeyState("Ctrl", "P") {
+    if (GetKeyState("Ctrl", "P") && !GetKeyState("Alt", "P")) {      ; Ctrl + Alt = delete, below
+        if (StickyDisplayMode = "Mini") {
+            ; The Global pad of the Mini row is part of the Mini palette: Ctrl + drag moves that palette
+            ; (the Big origin variables are empty while the Big block has never been shown).
+            StickyTileMouseKey := "__label__"
+            StickyTilePendingAction := "move"
+            DllCall("SetCapture", "Ptr", hwnd)
+            BeginStickyTileMove()
+            return
+        }
         BeginBigStickyMove()
         DllCall("SetCapture", "Ptr", hwnd)
         return
     }
-    if IsBigStickyCommandWindow(hwnd) {
+    if IsCommandStripWindow(hwnd) {
         BigStickyCommandAction := GetBigStickyCommandAction(lParam >> 16 & 0xFFFF)
         DllCall("SetCapture", "Ptr", hwnd)
         return
@@ -4617,7 +2922,6 @@ BigStickyMouseDown(hwnd, lParam)
         return
 
     key := BigStickyHwndKeys.Has(hwnd) ? BigStickyHwndKeys[hwnd] : BigStickyLabels[hwnd]
-    modifier := GetStickyTileModifier()
     MouseGetPos &pressX, &pressY
     isPad := BigStickyHwndKeys.Has(hwnd)
     if (isPad)
@@ -4627,51 +2931,39 @@ BigStickyMouseDown(hwnd, lParam)
             : (StickyColors.Has(key) ? StickyColors[key] : "")
         pressedOnDot := false
     }
-    ; Shift pressed on the dot = drag with axis lock, not a modified double-click.
-    if (modifier = "Shift" && IsPressOnBigStickyDot(key))
-        modifier := ""
-    ; Alt on the split pad being edited = influence drag (Alt + click on ANY other pad stays the pipette)
-    if (modifier = "Alt" && isPad && IsBigStickyInfluenceTarget(key)) {
-        doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
-        if (BigStickyLastModifiedKey = key && BigStickyLastModifier = modifier
-            && A_TickCount - BigStickyLastModifiedTick <= doubleClickTime) {
-            CancelPendingPipette()
-            BigStickyGestureKey := key
-            BigStickyGesturePendingSelect := "delete"
-            BigStickyLastModifiedKey := "", BigStickyLastModifier := ""
-            BigStickyLastModifiedTick := 0
-            DllCall("SetCapture", "Ptr", hwnd)
-            return
-        }
-        BigStickyLastModifiedKey := key, BigStickyLastModifier := modifier
-        BigStickyLastModifiedTick := A_TickCount
-        BigInfluenceClickColor := clickedColor
-        BeginBigStickyInfluence(key, hwnd)
+    ; Shift + click on the number (or G) of the selected pad = edit, like the edit button (applied on release)
+    if (GetKeyState("Shift", "P") && IsBigStickyOrdinalLabel(key, hwnd)
+        && (key = StickyGlobalTileKey ? GlobalTileSelected : key = ActiveStickyKey)) {
+        BigStickyGestureKey := key
+        BigStickyGesturePendingSelect := "stickyEdit"
+        DllCall("SetCapture", "Ptr", hwnd)
         return
     }
-    if (modifier != "") {
-        doubleClickTime := DllCall("GetDoubleClickTime", "UInt")
-        if (BigStickyLastModifiedKey = key && BigStickyLastModifier = modifier
-            && A_TickCount - BigStickyLastModifiedTick <= doubleClickTime) {
-            if (modifier = "Alt")
-                CancelPendingPipette()              ; Alt + double click = delete, not a pipette
+    ; Shift on the split pad being edited, off the dot = influence drag (Shift on the dot stays the axis lock)
+    if (isPad && GetKeyState("Shift", "P") && !IsPressOnBigStickyDot(key) && IsBigStickyInfluenceTarget(key)) {
+        BeginInfluence(key, hwnd, , clickedColor)
+        return
+    }
+    if GetKeyState("Alt", "P") {
+        ; Ctrl + Alt + click = delete (applied on release). Alt + click = pipette, instant.
+        if GetKeyState("Ctrl", "P") {
             BigStickyGestureKey := key
-            BigStickyGesturePendingSelect := GetStickyTileActionForModifier(modifier)
-            BigStickyLastModifiedKey := "", BigStickyLastModifier := ""
-            BigStickyLastModifiedTick := 0
+            BigStickyGesturePendingSelect := "delete"
             DllCall("SetCapture", "Ptr", hwnd)
         } else {
-            BigStickyLastModifiedKey := key, BigStickyLastModifier := modifier
-            BigStickyLastModifiedTick := A_TickCount
-            if (modifier = "Alt")
-                SchedulePipette(key, clickedColor)  ; Alt + click: selected paint, unless a second click follows
+            PadLastClickKey := "", PadLastClickZone := ""     ; the lookup above must not retarget a zone
+            if (pressedOnDot) {                               ; dot = color + water + opacity
+                GetStickyPadValues(key, &water, &opacity)
+                StartPipette(clickedColor, water, opacity)
+            } else                                            ; zone or label = color only
+                StartPipette(clickedColor)
         }
         return
     }
 
     BigStickyGestureKey := key
     BigStickyGesturePendingSelect := false
-    BigStickyGestureMoved := false
+    BigStickyGestureMoved := false, BigStickyGestureRamped := false
     BigStickyGestureOnPad := isPad
 	BigShiftActive := false
     BigStickyGestureStartX := pressX, BigStickyGestureStartY := pressY
@@ -4731,8 +3023,8 @@ BigStickyFindPressTarget(&lParam)
     lParam := 0
     MouseGetPos(&mx, &my, &winHwnd, &ctlHwnd, 2)
     for h in [ctlHwnd, winHwnd] {
-        if (h && (BigStickyHwndKeys.Has(h) || BigStickyLabels.Has(h) || IsBigStickyCommandWindow(h))) {
-            if IsBigStickyCommandWindow(h) {
+        if (h && (BigStickyHwndKeys.Has(h) || BigStickyLabels.Has(h) || IsCommandStripWindow(h))) {
+            if IsCommandStripWindow(h) {
                 try {
                     WinGetPos(&wx, &wy, , , "ahk_id " . h)
                     lParam := (((my - wy) & 0xFFFF) << 16) | ((mx - wx) & 0xFFFF)
@@ -4763,7 +3055,7 @@ IsPhysicalLButtonDown()
 BigStickyPollClick()
 {
     static wasDown := false, fallbackActive := false, target := 0, lp := 0, pressTick := 0
-    global StickyDisplayMode, BigStickyPressTick, RecallDepth, MiniGlobalPadVisible
+    global StickyDisplayMode, BigStickyPressTick, RecallDepth, MiniGlobalPadVisible, MiniPadVisible
 
     down := IsPhysicalLButtonDown()
     if (!down && !wasDown)
@@ -4772,7 +3064,7 @@ BigStickyPollClick()
         wasDown := true
         target := 0, fallbackActive := false
         ; Big mode, or Mini mode with its Global pad shown (the only Mini pad served by the Big gestures)
-        if ((StickyDisplayMode != "Big" && !MiniGlobalPadVisible) || RecallDepth > 0)
+        if ((StickyDisplayMode != "Big" && !MiniGlobalPadVisible && !MiniPadVisible) || RecallDepth > 0)
             return
         pressTick := A_TickCount
         BigStickyPressTick := pressTick
@@ -4800,7 +3092,7 @@ BigStickyPollClick()
 BigStickyMouseUp()
 {
     global BigStickyGestureKey, BigStickyGesturePendingSelect, BigStickyGestureMoved
-    global BigStickyGestureColor, BigStickyGestureOnPad
+    global BigStickyGestureColor, BigStickyGestureOnPad, BigStickyGestureRamped
     global BigStickyMoveActive, BigStickyCommandAction
 
     HideBigStickyDragGuard()
@@ -4809,8 +3101,8 @@ BigStickyMouseUp()
     ToolTip()                                     ; value tooltip stops as soon as the click is released
     if (BigStickyGestureKey != "" && BigStickyGestureMoved)
         SetTimer HideXYColorSquare, -500
-    if (BigInfluenceKey != "") {
-        FinishBigStickyInfluence()
+    if (IsBigInfluenceActive()) {
+        FinishInfluence()
         return 0
     }
     if (BigStickyMoveActive) {
@@ -4831,7 +3123,7 @@ BigStickyMouseUp()
     clickedColor := BigStickyGestureColor
     clickedOnPad := BigStickyGestureOnPad
     BigStickyGestureKey := "", BigStickyGesturePendingSelect := false
-    BigStickyGestureMoved := false
+    BigStickyGestureMoved := false, BigStickyGestureRamped := false
     BigStickyGestureColor := "", BigStickyGestureOnPad := false
     SetTimer TrackBigStickyGesture, 0
 
@@ -4842,6 +3134,10 @@ BigStickyMouseUp()
     }
     if (action = "edit") {
         EditStickyTileColor(key)
+        return 0
+    }
+    if (action = "stickyEdit") {
+        RunStickyAction("stickyEdit")
         return 0
     }
     if (action = "update") {
@@ -4900,16 +3196,34 @@ TrackBigStickyGesture()
     MouseGetPos &mx, &my
     key := BigStickyGestureKey
     padSurface := GetBigPadSurface(key)      ; Big pad, or the Mini Global pad
-    global BigStickyGrabOffsetX, BigStickyGrabOffsetY
-    zx := mx - BigStickyGrabOffsetX - (padSurface.x + 1)
-    zy := my - BigStickyGrabOffsetY - (padSurface.y + 1)
+    global BigStickyGrabOffsetX, BigStickyGrabOffsetY, BigStickyGestureRamped
     size := padSurface.size
     zoneSize := size - 2
     ; Click/drag safety: below this total movement (|dx| + |dy|, in px) the press stays a plain click,
     ; so the dot does not move. Raise it to tolerate more hand shake, lower it for a more reactive drag.
-    if (Abs(mx - BigStickyGestureStartX) + Abs(my - BigStickyGestureStartY) < 8)
+    ; Latched: once the threshold has been crossed it no longer applies, so coming back over the start point does not freeze the dot.
+    if (!BigStickyGestureMoved && Abs(mx - BigStickyGestureStartX) + Abs(my - BigStickyGestureStartY) < 8)
         return
     BigStickyGestureMoved := true
+	; Soft start: after the 8 px threshold the dot trails the pointer by a lag that first grows slightly
+    ; (slow start, ~0.4x over the first 10 px), then fades out over 50 px. 1:1 afterwards. Peak speed ~1.4x.
+    ; Continuous at both ends (no jump). Shift (axis lock) keeps the raw pointer for now.
+    px := mx, py := my
+    if (!BigStickyGestureRamped && !GetKeyState("Shift", "P")) {
+        rx := mx - BigStickyGestureStartX, ry := my - BigStickyGestureStartY
+        dist := Abs(rx) + Abs(ry)
+        if (dist >= 58) {
+            BigStickyGestureRamped := true
+        } else {
+         t := (dist - 8) / 50
+         lag := 8 + t * (30 + t * (-84 + t * 46))
+         k := (dist - lag) / dist
+         px := BigStickyGestureStartX + rx * k
+         py := BigStickyGestureStartY + ry * k
+        }
+    }
+    zx := px - BigStickyGrabOffsetX - (padSurface.x + 1)
+    zy := py - BigStickyGrabOffsetY - (padSurface.y + 1)
     pctX := Max(0, Min(100, zx / zoneSize * 100))
     pctY := Max(0, Min(100, zy / zoneSize * 100))
 	if GetKeyState("Shift", "P") {
@@ -4950,23 +3264,7 @@ TrackBigStickyGesture()
     noWaterTile := (key != StickyGlobalTileKey && StickyBrushValues[key].water = 0)
     if (noWaterTile)
         water := 0
-    if (key = StickyGlobalTileKey) {
-        GlobalWater := water, GlobalOpacity := opacity
-        entry := {key: key, color: GlobalColor
-            , newColor: StickyPaletteResults.Has(key) ? StickyPaletteResults[key] : ""
-            , influenceColor: StickyInfluenceColors.Has(key) ? StickyInfluenceColors[key] : ""
-            , paletteLayout: true, dotColor: GetStickyPaletteDotColor(key)
-            , water: water, opacity: opacity}
-    } else {
-        values := StickyBrushValues[key]
-        values.water := water, values.opacity := opacity
-        StickyBrushValues[key] := values
-        entry := {key: key, color: StickyColors[key]
-            , newColor: StickyPaletteResults.Has(key) ? StickyPaletteResults[key] : ""
-            , dotColor: GetStickyPaletteDotColor(key), water: water, opacity: opacity}
-    }
-    bigDot := GetBigPadDot(key)
-    UpdateBigStickyDot(bigDot, entry)
+    bigDot := SetPadValues(key, water, opacity)
     RaiseBigStickyDragGuard()
     bannerColor := GetStickyPaletteDotColor(key)
     ShowXYColorSquare(opacity, "waterOpacityPad", bannerColor)
@@ -4999,9 +3297,9 @@ FinishBigStickyGesture(key)
 }
 
 ; =====================================================================
-; Influence: Alt + drag on the split Big pad.
+; Influence: Shift + drag (off the dot) on the split Big pad.
 ;   pad zones  = the saved origin, current result, and (when present) influence color.
-;   Alt + drag mixes origin and influence; during the drag the result follows the rate (0 .. 1).
+;   Shift + drag mixes origin and influence; during the drag the result follows the rate (0 .. 1).
 ;   release    = the mixed color is written into Rebelle; the influence stays in memory so the next
 ;                drag can start again from the origin. Clicking a zone selects its color for the dot;
 ;                "Edit" promotes the dot's base color to origin.
@@ -5032,38 +3330,31 @@ GetBigInfluenceEnds(key, &origin, &current)
     return (origin != current) || StickyInfluenceColors.Has(key)
 }
 
+; Color of a zone of a Sticky / Global pad at x (percent of the width). Also notes the zone in
+; PadLastClickKey / PadLastClickZone: SelectStickyPaletteColor keeps it as the target of the next color
+; changes made in Rebelle (Multi mix). A single-colored pad has no distinct zone: nothing is noted.
 GetStickyPaletteColorAt(key, x, &isInfluence := false)
 {
-    global StickyGlobalTileKey, GlobalColor, GlobalColorBase, StickyColors
-    global StickyPaletteResults, StickyInfluenceColors
+    global StickyGlobalTileKey, GlobalColor, StickyColors
+    global StickyPaletteResults, StickyInfluenceColors, PadLastClickKey, PadLastClickZone
 
     isInfluence := false
-    if (key = StickyGlobalTileKey) {
+    PadLastClickKey := key, PadLastClickZone := ""
+    if (key = StickyGlobalTileKey)
         origin := NormalizeStickyHexColor(GlobalColor)
-        if (!StickyPaletteResults.Has(key))
-            return origin
-        result := NormalizeStickyHexColor(StickyPaletteResults[key])
-        if (!StickyInfluenceColors.Has(key))
-            return x < 42.5 ? origin : result
-        if (x < 42.5)
-            return origin
-        if (x < 85)
-            return result
-        isInfluence := true
-        return NormalizeStickyHexColor(StickyInfluenceColors[key])
-    }
-    if (!StickyColors.Has(key))
+    else if (StickyColors.Has(key))
+        origin := NormalizeStickyHexColor(StickyColors[key])
+    else
         return ""
-    origin := NormalizeStickyHexColor(StickyColors[key])
     if (!StickyPaletteResults.Has(key))
         return origin
-    result := NormalizeStickyHexColor(StickyPaletteResults[key])
-    if (!StickyInfluenceColors.Has(key))
-        return x < 42.5 ? origin : result
-    if (x < 42.5)
+    zone := PadZoneAt(x, StickyInfluenceColors.Has(key))
+    if (StickyInfluenceColors.Has(key))
+        PadLastClickZone := zone
+    if (zone = "origin")
         return origin
-    if (x < 85)
-        return result
+    if (zone = "result")
+        return NormalizeStickyHexColor(StickyPaletteResults[key])
     isInfluence := true
     return NormalizeStickyHexColor(StickyInfluenceColors[key])
 }
@@ -5147,10 +3438,70 @@ GetBigPadSurface(key)
 {
     global BigStickyWindows, StickyGlobalTileKey, StickyDisplayMode
     global MiniGlobalPadSurface, MiniGlobalPadVisible
+    global MiniPadSurface, MiniPadVisible
 
     if (key = StickyGlobalTileKey && StickyDisplayMode != "Big")
         return (MiniGlobalPadVisible && IsObject(MiniGlobalPadSurface)) ? MiniGlobalPadSurface : ""
+    if (IsMiniStickyPadKey(key))
+        return (MiniPadVisible && IsObject(MiniPadSurface)) ? MiniPadSurface : ""
     return BigStickyWindows.Has(key) ? BigStickyWindows[key] : ""
+}
+
+; True for the Sticky bound to the Mini Sticky pad (the Mini pad is served by the Big gestures).
+IsMiniStickyPadKey(key)
+{
+    global StickyDisplayMode, MiniPadSourceKey, StickyGlobalTileKey
+
+    return StickyDisplayMode != "Big" && key != "" && key != StickyGlobalTileKey && key = MiniPadSourceKey
+}
+
+; The Mini Sticky pad dot is the single DotGui window; this object lets the Big gestures drive it like a Big dot
+; (UpdateBigStickyDot repaints and moves it in place, the window is not rebuilt).
+GetMiniPadDot()
+{
+    global DotGui, MiniPadVisible, MiniPadRect, MiniPadSize, MiniPadSourceKey
+    global LastDotX, LastDotY, MiniPadLastDotColor, MiniPadLastDotAppliedColor
+    static dot := ""
+
+    if (!MiniPadVisible || !DotGuiWindowExists())
+        return ""
+    if (!IsObject(dot) || dot.gui != DotGui)
+        dot := {gui: DotGui, key: "", x: 0, y: 0, size: MiniPadSize, color: "", opacity: 0
+            , appliedColor: "", centerX: 0, centerY: 0, mini: true}
+    dot.key := MiniPadSourceKey
+    dot.x := MiniPadRect.l, dot.y := MiniPadRect.t, dot.size := MiniPadSize
+    dot.color := MiniPadLastDotColor, dot.appliedColor := MiniPadLastDotAppliedColor
+    dot.centerX := LastDotX, dot.centerY := LastDotY
+    GetMiniPadValues(&padColor, &padWater, &padOpacity)
+    dot.opacity := padOpacity
+    return dot
+}
+
+; After a Big dot update: the Mini dot's color cache and position follow what was painted.
+SyncMiniDotCache(dot)
+{
+    global MiniPadLastDotColor, MiniPadLastDotAppliedColor, LastDotX, LastDotY, LastDotVisible
+
+    if (!IsObject(dot) || !dot.HasOwnProp("mini"))
+        return
+    MiniPadLastDotColor := dot.color
+    MiniPadLastDotAppliedColor := dot.appliedColor
+    LastDotX := dot.centerX, LastDotY := dot.centerY
+    LastDotVisible := true
+}
+
+; Clicks on the Mini Sticky pad go to the Big gestures, like the Mini Global pad (key = the bound Sticky).
+RegisterMiniPadSurface()
+{
+    global MiniPadSurface, MiniPadSourceKey, BigStickyHwndKeys
+
+    if (!IsObject(MiniPadSurface))
+        return
+    if (MiniPadSourceKey != "")
+        BigStickyHwndKeys[MiniPadSurface.hwnd] := MiniPadSourceKey
+    else if (BigStickyHwndKeys.Has(MiniPadSurface.hwnd))
+        BigStickyHwndKeys.Delete(MiniPadSurface.hwnd)
+    RegisterMiniPadTags()
 }
 
 GetBigPadDot(key)
@@ -5160,16 +3511,20 @@ GetBigPadDot(key)
 
     if (key = StickyGlobalTileKey && StickyDisplayMode != "Big")
         return (MiniGlobalPadVisible && IsObject(MiniGlobalPadDot)) ? MiniGlobalPadDot : ""
+    if (IsMiniStickyPadKey(key))
+        return GetMiniPadDot()
     return BigStickyDots.Has(key) ? BigStickyDots[key] : ""
 }
 
 GetBigStickyColorAtPoint(key, x, &isDot := false)
 {
-    global BigStickyWindows
+    global BigStickyWindows, PadLastClickKey, PadLastClickZone
 
     isDot := IsPressOnBigStickyDot(key)
-    if (isDot)
+    if (isDot) {
+        PadLastClickKey := key, PadLastClickZone := ""      ; the dot is not a zone: the target stays
         return GetStickyPaletteDotColor(key)
+    }
     surface := GetBigPadSurface(key)
     if !IsObject(surface)
         return ""
@@ -5182,6 +3537,12 @@ SelectStickyPaletteColor(key, color, hwnd := 0)
     global StickyGlobalTileKey, GlobalColor, ActiveStickyKey, CachedBrushInfo
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor, MiniPadTintColor
     global GlobalColorBase
+    global PadTargetZone, PadLastClickKey, PadLastClickZone
+
+    ; the zone just clicked becomes the target of the next color changes made in Rebelle (Multi mix)
+    if (PadLastClickKey = key && PadLastClickZone != "")
+        PadTargetZone[key] := PadLastClickZone
+    PadLastClickKey := "", PadLastClickZone := ""
 
     if (color = "" || !RegExMatch(color, "i)^[0-9a-f]{6}$"))
         return false
@@ -5219,130 +3580,172 @@ IsBigStickyInfluenceTarget(key)
     return GetBigInfluenceEnds(key, &origin, &current)
 }
 
-BeginBigStickyInfluence(key, hwnd)
+; ---- Influence gesture: one tracking for the Big pads and the Mini pad ------------------------------
+; key = the pad (Big, Mini Global or Mini Sticky), hwnd = its window, captured.
+IsBigInfluenceActive()
 {
-    global BigInfluenceKey, BigInfluenceOrigin, BigInfluenceColor, BigInfluenceMix, BigInfluenceMemory
-    global BigInfluenceStartX, BigInfluenceMoved, BigInfluenceLastRate
-    global PipettePendingKey, PipettePendingColor, StickyColors, StickyInfluenceColors
-    global StickyGlobalTileKey, GlobalColor, BigInfluenceClickColor
+    global InfluenceActive
+    return InfluenceActive
+}
+
+BeginInfluence(key, hwnd, startX := "", clickColor := "")
+{
+    global InfluenceActive, InfluenceKey, InfluenceOrigin, InfluenceColor, InfluenceMix, InfluenceBase
+    global InfluenceStartX, InfluenceMoved, InfluenceLastRate, InfluenceClickColor, InfluenceRate0, InfluenceRate
+    global BigInfluenceMemory
+    global StickyColors, StickyInfluenceColors, StickyGlobalTileKey
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor
 
     GetBigInfluenceEnds(key, &origin, &current)
     influence := current
     if (StickyInfluenceColors.Has(key))
         influence := NormalizeStickyHexColor(StickyInfluenceColors[key])
-    pend := PipettePendingKey
-    if (pend != "" && pend != key) {
-        ; Alt + click on another pad just before: its color is the influence (it is not applied here;
-        ; the pending pipette is dropped as soon as the drag really starts)
-        pendColor := PipettePendingColor != "" ? PipettePendingColor
-            : ((pend = StickyGlobalTileKey) ? GetStickyPaletteDotColor(pend) : (StickyColors.Has(pend) ? StickyColors[pend] : ""))
-        if (pendColor != "")
-            influence := NormalizeStickyHexColor(pendColor)
-    } else if (key = StickyGlobalTileKey && BigInfluenceMemory.Has(key)) {
+    if (key = StickyGlobalTileKey && BigInfluenceMemory.Has(key)) {
         ; the right half is still our last mix: keep the influence color we had
         mem := BigInfluenceMemory[key]
         if (mem.origin = origin && mem.result = current)
             influence := mem.influence
     }
-    BigInfluenceKey := key
-    BigInfluenceOrigin := origin
-    BigInfluenceColor := influence
-    BigInfluenceClickColor := BigInfluenceClickColor != "" ? BigInfluenceClickColor : current
+    ; Simple mix: the result is mix(origin, influence, rate). The drag continues from the rate of the last
+    ; drag, as long as the pad still shows that mix (same origin, same influence, same result);
+    ; otherwise (new influence, result reset, other session) it starts from 0.
+    rate0 := 0
+    if (BigInfluenceMemory.Has(key)) {
+        mem := BigInfluenceMemory[key]
+        if (mem.origin = origin && mem.influence = influence && mem.result = current && mem.HasOwnProp("rate"))
+            rate0 := mem.rate
+    }
+    if (startX = "")
+        MouseGetPos &startX
+    InfluenceRate0 := rate0
+    InfluenceRate := rate0
+    InfluenceActive := true
+    InfluenceKey := key
+    InfluenceOrigin := origin
+    InfluenceColor := influence
+    InfluenceClickColor := clickColor != "" ? clickColor : current
     if (StickyPaletteSelectionKey = key)
         StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
-    BigInfluenceMix := current
-    BigInfluenceMoved := false
-    BigInfluenceLastRate := -1
-    MouseGetPos &mx
-    BigInfluenceStartX := mx
+    InfluenceMix := current
+    InfluenceBase := current
+    InfluenceStartX := startX
+    InfluenceMoved := false
+    InfluenceLastRate := 2
     try ShowBigStickyDragGuard(key)         ; nothing reaches the canvas during the drag
     DllCall("SetCapture", "Ptr", hwnd)
-    SetTimer TrackBigStickyInfluence, 15
+    SetTimer TrackInfluence, 15
     RaiseBigStickyOverlays()
     SetTimer RaiseBigStickyOverlays, -30
 }
 
-TrackBigStickyInfluence()
+TrackInfluence()
 {
-    global BigInfluenceKey, BigInfluenceOrigin, BigInfluenceColor, BigInfluenceMix
-    global BigInfluenceStartX, BigInfluenceMoved, BigInfluenceLastRate
+    global InfluenceActive, InfluenceKey, InfluenceOrigin, InfluenceColor, InfluenceMix, InfluenceBase
+    global InfluenceStartX, InfluenceMoved, InfluenceLastRate, SimpleOrMultiMix, InfluenceRate0, InfluenceRate
     global BigInfluenceDeadZone, BigInfluenceSpan, BigInfluenceCurve
-    global PipettePendingKey, BigStickyWindows
     global BigStickyLastModifiedKey, BigStickyLastModifier, BigStickyLastModifiedTick
-    global StickyInfluenceColors, StickyGlobalTileKey
+    global StickyPaletteResults, StickyInfluenceColors
 
-    if (BigInfluenceKey = "") {
-        SetTimer TrackBigStickyInfluence, 0
+    if (!InfluenceActive) {
+        SetTimer TrackInfluence, 0
         return
     }
     if !IsLButtonDown() {
-        SetTimer TrackBigStickyInfluence, 0
-        return BigStickyMouseUp()
+        SetTimer TrackInfluence, 0
+        return BigStickyMouseUp()           ; releases the capture and the guard, then FinishInfluence
     }
     MouseGetPos &mx
-    dx := mx - BigInfluenceStartX
-    if (!BigInfluenceMoved) {
+    dx := mx - InfluenceStartX
+    if (!InfluenceMoved) {
         if (Abs(dx) < BigInfluenceDeadZone)
             return                          ; still a tap: nothing changes
-        BigInfluenceMoved := true
+        InfluenceMoved := true
         BigStickyLastModifiedKey := "", BigStickyLastModifier := "", BigStickyLastModifiedTick := 0
-        StickyInfluenceColors[BigInfluenceKey] := BigInfluenceColor
-        if (PipettePendingKey != "")
-            CancelPendingPipette()          ; the drag took over: no pipette of the other pad
+        StickyInfluenceColors[InfluenceKey] := InfluenceColor
     }
+    ; Direction of the drag = what is poured into the result: LEFT = the influence (the zone on the right
+    ; flows toward the result), RIGHT = the origin (the zone on the left flows toward it).
     span := UiPadSize() * BigInfluenceSpan
-    u := Max(0, Min(1, (dx - BigInfluenceDeadZone) / span))
-    rate := u ** BigInfluenceCurve
-    if (rate = BigInfluenceLastRate)
-        return
-    BigInfluenceLastRate := rate
-    mix := MixInfluenceColors(BigInfluenceOrigin, BigInfluenceColor, rate)
-    BigInfluenceMix := mix
-    ShowBigStickyInfluencePreview(BigInfluenceKey, mix)
-    surface := GetBigPadSurface(BigInfluenceKey)
-    if IsObject(surface) {
-        ToolTip("Influence " . Round(rate * 100) . " %"
-            , surface.x + surface.size // 2 - 40, surface.y + surface.size + 6)
+    if (SimpleOrMultiMix = "Multi") {
+        ; Multi: from the mix the drag started with. rate > 0 = toward the influence, rate < 0 = toward the origin.
+        u := Max(0, Min(1, (Abs(dx) - BigInfluenceDeadZone) / span))
+        rate := (dx < 0 ? 1 : -1) * (u ** BigInfluenceCurve)
+    } else {
+        ; Simple: the result is mix(origin, influence, rate), rate in 0..1. The drag moves it from the memorized
+        ; rate: left = more influence, right = less (back to the origin at 0).
+        d := dx < 0 ? Min(0, dx + BigInfluenceDeadZone) : Max(0, dx - BigInfluenceDeadZone)
+        u := Max(0, Min(1, InfluenceRate0 ** (1 / BigInfluenceCurve) - d / span))
+        rate := u ** BigInfluenceCurve
     }
+    if (rate = InfluenceLastRate)
+        return
+    InfluenceLastRate := rate
+    InfluenceRate := rate
+    mix := ComputeInfluenceMix(InfluenceBase, InfluenceOrigin, InfluenceColor, rate)
+    InfluenceMix := mix
+    StickyPaletteResults[InfluenceKey] := mix       ; the right half shows the mix; Rebelle is not touched yet
+    RememberStickyPaletteDotColor(InfluenceKey, mix)
+    tip := (rate < 0 ? "Origin " . Round(-rate * 100) : "Influence " . Round(rate * 100)) . " %"
+    UpdateBigStickyColor(InfluenceKey, mix)
+    surface := GetBigPadSurface(InfluenceKey)
+    if IsObject(surface)
+        ToolTip(tip, surface.x + surface.size // 2 - 40, surface.y + surface.size + 6)
 }
 
-; Shows the mix in the right half (the saved color stays on the left), without touching Rebelle.
-ShowBigStickyInfluencePreview(key, mix)
+; Mix of an influence drag, chosen by the Mix mode option (tray menu).
+; Simple: rate in 0..1 (share of influence in the mix). Multi: base = the mix the drag started from,
+; rate signed (> 0 toward the influence, < 0 toward the origin).
+ComputeInfluenceMix(base, origin, influence, rate)
 {
-    global StickyGlobalTileKey, GlobalColor, StickyPaletteResults
+    global SimpleOrMultiMix
 
-    StickyPaletteResults[key] := mix
-    RememberStickyPaletteDotColor(key, mix)
-    UpdateBigStickyColor(key, mix)
+    if (SimpleOrMultiMix = "Multi")
+        return ComputeMultiMix(base, origin, influence, rate)
+    return ComputeSimpleMix(origin, influence, rate)
+}
+
+; Simple: two-color mix, always computed from the origin (the current behavior).
+ComputeSimpleMix(origin, influence, rate)
+{
+    return MixInfluenceColors(origin, influence, rate)
+}
+
+; Multi: the mix starts from the current mix (never reset to the origin) and moves toward the
+; influence (rate > 0, drag to the left) or toward the origin (rate < 0, drag to the right). Always computed from the drag's base color.
+ComputeMultiMix(base, origin, influence, rate)
+{
+    if (rate = 0)
+        return base
+    if (rate < 0)
+        return MixInfluenceColors(base, origin, -rate)
+    return MixInfluenceColors(base, influence, rate)
 }
 
 ; Called by BigStickyMouseUp when the button is released.
-FinishBigStickyInfluence()
+FinishInfluence()
 {
-    global BigInfluenceKey, BigInfluenceMoved, BigInfluenceOrigin, BigInfluenceColor, BigInfluenceMix
-    global BigInfluenceMemory, BigInfluenceClickColor
-    global StickyGlobalTileKey, StickyPaletteResults, StickyInfluenceColors
+    global InfluenceActive, InfluenceKey, InfluenceOrigin, InfluenceColor, InfluenceMix
+    global InfluenceMoved, InfluenceClickColor, InfluenceRate
+    global BigInfluenceMemory, StickyPaletteResults, StickyInfluenceColors
 
-    SetTimer TrackBigStickyInfluence, 0
-    key := BigInfluenceKey
-    moved := BigInfluenceMoved
-    origin := BigInfluenceOrigin, influence := BigInfluenceColor, mix := BigInfluenceMix
-    BigInfluenceKey := "", BigInfluenceMoved := false
+    SetTimer TrackInfluence, 0
+    if (!InfluenceActive)
+        return
+    key := InfluenceKey
+    moved := InfluenceMoved
+    origin := InfluenceOrigin, influence := InfluenceColor, mix := InfluenceMix
+    clickColor := InfluenceClickColor, rate := InfluenceRate
+    InfluenceActive := false, InfluenceMoved := false, InfluenceKey := ""
+    InfluenceClickColor := ""
     if (!moved) {
-        clickColor := BigInfluenceClickColor
-        BigInfluenceClickColor := ""
-        if (clickColor != "")
-            SchedulePipette(key, clickColor)
         return                              ; a tap: nothing happened, the sync stays as it was
     }
-    BigInfluenceClickColor := ""
-    BigInfluenceMemory[key] := {origin: origin, influence: influence, result: mix}
+    BigInfluenceMemory[key] := {origin: origin, influence: influence, result: mix, rate: rate}   ; rate: next Simple drag
     StickyInfluenceColors[key] := influence
     StickyPaletteResults[key] := mix
     RememberStickyPaletteDotColor(key, mix)
     SaveStickyPresets()
-    CommitBigStickyInfluence(key, mix)
+    CommitBigStickyInfluence(key, mix)      ; the mix goes into Rebelle
 }
 
 ; The mix is applied at release; Edit promotes the Sticky dot's base color.
@@ -5379,172 +3782,10 @@ CommitBigStickyInfluence(key, mix)
     }
 }
 
-; ---- THE CALCULATION ---------------------------------------------------------------------------------
-; origin, influence: "RRGGBB"; rate: the quantity of paint B added, 0 (origin only) .. 1 (influence only).
-; Returns "RRGGBB". The two ends come back exactly. Model: see SpectralMix.ahk (Kubelka-Munk).
-MixInfluenceColors(origin, influence, rate)
-{
-    global InfluenceMixModel
-
-    rate := Max(0, Min(1, rate))
-    if (InfluenceMixModel = "Linear")
-        return MixInfluenceColorsLinear(origin, influence, rate)
-    return SpectralMixHex(origin, influence, rate)
-}
-
-; Plain blend channel by channel (the first, temporary version): kept to compare with the paint-like mix.
-MixInfluenceColorsLinear(origin, influence, rate)
-{
-    a := Integer("0x" . origin), b := Integer("0x" . influence)
-    result := 0
-    for shift in [16, 8, 0] {
-        ca := (a >> shift) & 0xFF, cb := (b >> shift) & 0xFF
-        result |= (Round(ca + (cb - ca) * rate) << shift)
-    }
-    return Format("{:06X}", result)
-}
-
 ; ---- Influence on the MINI pad (same rules as the Big pads) ----------------------------------------
 ; The Mini pad is split when the live color (MiniPadTintColor) differs from the saved color of the active
-; Sticky (or the Global base): left = saved color, right = live color. Alt + drag on that split pad = influence.
-; (Alt + click on a palette tile stays the pipette; the Mini pad itself has no other use for Alt.)
-
-; The ends of the split Mini pad. False if it is not split.
-GetMiniInfluenceEnds(&origin, &current, &key)
-{
-    global MiniPadTintColor, MiniPadSourceKey, StickyColors, StickyGlobalTileKey
-    global StickyPaletteResults, StickyInfluenceColors
-
-    origin := "", current := "", key := ""
-    if (MiniPadTintColor = "")
-        return false
-    live := NormalizeStickyHexColor(MiniPadTintColor)
-    GetMiniPadRenderColors(live, &left, &right, &influence, &paletteLayout)
-    if (right = "")
-        return false
-    origin := NormalizeStickyHexColor(left)
-    current := NormalizeStickyHexColor(right)
-    key := MiniPadSourceKey
-    return StickyPaletteResults.Has(key)
-        && (origin != current || StickyInfluenceColors.Has(key))
-}
-
-IsMiniInfluenceTarget()
-{
-    return GetMiniInfluenceEnds(&origin, &current, &key)
-}
-
-BeginMiniInfluence(mouseX, clickColor := "")
-{
-    global MiniInfluenceActive, MiniInfluenceKey, MiniInfluenceOrigin, MiniInfluenceColor, MiniInfluenceMix
-    global MiniInfluenceStartX, MiniInfluenceMoved, MiniInfluenceLastRate
-    global BigInfluenceMemory, PipettePendingKey, PipettePendingColor
-    global StickyColors, StickyInfluenceColors, StickyGlobalTileKey, GlobalColor, MiniInfluenceClickColor
-    global StickyPaletteSelectionKey, StickyPaletteSelectionColor
-
-    GetMiniInfluenceEnds(&origin, &current, &key)
-    influence := current
-    if (StickyInfluenceColors.Has(key))
-        influence := NormalizeStickyHexColor(StickyInfluenceColors[key])
-    pend := PipettePendingKey
-    if (pend != "" && pend != key) {
-        ; Alt + click on a tile just before: its color is the influence (dropped pipette once the drag starts)
-        pendColor := PipettePendingColor != "" ? PipettePendingColor
-            : ((pend = StickyGlobalTileKey) ? GetStickyPaletteDotColor(pend) : (StickyColors.Has(pend) ? StickyColors[pend] : ""))
-        if (pendColor != "")
-            influence := NormalizeStickyHexColor(pendColor)
-    } else if (key = StickyGlobalTileKey && BigInfluenceMemory.Has(key)) {
-        mem := BigInfluenceMemory[key]
-        if (mem.origin = origin && mem.result = current)
-            influence := mem.influence
-    }
-    MiniInfluenceActive := true
-    MiniInfluenceKey := key
-    MiniInfluenceOrigin := origin
-    MiniInfluenceColor := influence
-    MiniInfluenceClickColor := clickColor != "" ? clickColor : current
-    if (StickyPaletteSelectionKey = key)
-        StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
-    MiniInfluenceMix := current
-    MiniInfluenceStartX := mouseX
-    MiniInfluenceMoved := false
-    MiniInfluenceLastRate := -1
-    SetTimer HideXYColorSquare, 0
-    try ShowXYPadDragGuard()                ; nothing reaches the canvas during the drag
-    SetTimer TrackMiniInfluence, 15
-}
-
-TrackMiniInfluence()
-{
-    global MiniInfluenceActive, MiniInfluenceOrigin, MiniInfluenceColor, MiniInfluenceMix
-    global MiniInfluenceStartX, MiniInfluenceMoved, MiniInfluenceLastRate
-    global BigInfluenceDeadZone, BigInfluenceSpan, BigInfluenceCurve
-    global PipettePendingKey, MiniPadRect, BigStickyLastModifiedKey, BigStickyLastModifier
-    global BigStickyLastModifiedTick
-    global MiniInfluenceKey, StickyPaletteResults, StickyGlobalTileKey, StickyInfluenceColors
-
-    if (!MiniInfluenceActive) {
-        SetTimer TrackMiniInfluence, 0
-        return
-    }
-    if !IsLButtonDown() {
-        SetTimer TrackMiniInfluence, 0
-        return FinishMiniInfluence()
-    }
-    MouseGetPos &mx
-    dx := mx - MiniInfluenceStartX
-    if (!MiniInfluenceMoved) {
-        if (Abs(dx) < BigInfluenceDeadZone)
-            return                          ; still a tap: nothing changes
-        MiniInfluenceMoved := true
-        BigStickyLastModifiedKey := "", BigStickyLastModifier := "", BigStickyLastModifiedTick := 0
-        StickyInfluenceColors[MiniInfluenceKey] := MiniInfluenceColor
-        if (PipettePendingKey != "")
-            CancelPendingPipette()          ; the drag took over: no pipette of the other tile
-    }
-    span := UiPadSize() * BigInfluenceSpan
-    u := Max(0, Min(1, (dx - BigInfluenceDeadZone) / span))
-    rate := u ** BigInfluenceCurve
-    if (rate = MiniInfluenceLastRate)
-        return
-    MiniInfluenceLastRate := rate
-    mix := MixInfluenceColors(MiniInfluenceOrigin, MiniInfluenceColor, rate)
-    MiniInfluenceMix := mix
-    StickyPaletteResults[MiniInfluenceKey] := mix
-    RememberStickyPaletteDotColor(MiniInfluenceKey, mix)
-    UpdateMiniPadColor(mix, true)           ; the right half shows the mix; Rebelle is not touched yet
-    ToolTip("Influence " . Round(rate * 100) . " %", MiniPadRect.l, MiniPadRect.b + 6)
-}
-
-FinishMiniInfluence()
-{
-    global MiniInfluenceActive, MiniInfluenceMoved, MiniInfluenceKey, MiniInfluenceOrigin
-    global MiniInfluenceColor, MiniInfluenceMix, BigInfluenceMemory, MiniInfluenceClickColor
-    global StickyGlobalTileKey, StickyPaletteResults, StickyInfluenceColors
-
-    SetTimer TrackMiniInfluence, 0
-    if (!MiniInfluenceActive)
-        return
-    key := MiniInfluenceKey
-    moved := MiniInfluenceMoved
-    origin := MiniInfluenceOrigin, influence := MiniInfluenceColor, mix := MiniInfluenceMix
-    clickColor := MiniInfluenceClickColor
-    MiniInfluenceActive := false, MiniInfluenceMoved := false
-    MiniInfluenceClickColor := ""
-    HideXYPadDragGuard()
-    ToolTip()
-    if (!moved) {
-        if (clickColor != "")
-            SchedulePipette(key, clickColor)
-        return                              ; a tap: nothing happened
-    }
-    BigInfluenceMemory[key] := {origin: origin, influence: influence, result: mix}
-    StickyInfluenceColors[key] := influence
-    StickyPaletteResults[key] := mix
-    RememberStickyPaletteDotColor(key, mix)
-    SaveStickyPresets()
-    CommitBigStickyInfluence(key, mix)      ; the mix goes into Rebelle
-}
+; Sticky (or the Global base): left = saved color, right = live color. Shift + drag (off the dot) on that split pad = influence.
+; (Ctrl + Alt + click on a tile deletes it; Alt + click = pipette.)
 
 GetBigStickyCommandAction(localY)
 {
@@ -5563,18 +3804,7 @@ RunBigStickyCommand(action)
         HandleStickySpreadClick()
         return
     }
-    hwnd := GetNavWindowHwnd()
-    brush := GetCurrentBrushInfo(hwnd, true)
-    if (!IsObject(brush)) {
-        ShowOSD("Cannot identify the current brush.", 3000)
-        return
-    }
-    CacheCurrentBrush(brush, hwnd, true)
-    if (!TryReadCurrentHex(&color)) {
-        ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
-        return
-    }
-    HandleStickyAction(action, brush, color, "Big command strip")
+    RunStickyAction(action)
 }
 
 BeginBigStickyMove()
@@ -6826,50 +5056,6 @@ GetStickyTileCategoryStyle(category)
     return {text: GetStickyCategoryShortText(category), background: "454545", foreground: "FFFFFF"}
 }
 
-MeasureStickyCategoryLabelWidth(text)
-{
-    global UiScalePercent
-    static widthCache := Map()
-    cacheKey := text . "|" . UiScalePercent
-    if (widthCache.Has(cacheKey))
-        return widthCache[cacheKey]
-
-    screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
-    if (!screenDC)
-        throw Error("Could not measure the Sticky category label.")
-
-    font := 0
-    oldFont := 0
-    try {
-        dpiY := DllCall("gdi32\GetDeviceCaps", "Ptr", screenDC, "Int", 90, "Int")
-        if (dpiY <= 0)
-            throw Error("Could not read the display DPI for Sticky category labels.")
-        fontHeight := -DllCall("Kernel32\MulDiv", "Int", UiFont(9), "Int", dpiY, "Int", 72, "Int")
-        font := DllCall("gdi32\CreateFontW", "Int", fontHeight, "Int", 0, "Int", 0, "Int", 0
-            , "Int", 700, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 1, "UInt", 0
-            , "UInt", 0, "UInt", 5, "UInt", 0, "Str", "Segoe UI", "Ptr")
-        if (!font)
-            throw Error("Could not create the Sticky category label font.")
-        oldFont := DllCall("gdi32\SelectObject", "Ptr", screenDC, "Ptr", font, "Ptr")
-        if (!oldFont)
-            throw Error("Could not select the Sticky category label font.")
-
-        size := Buffer(8, 0)
-        if (!DllCall("gdi32\GetTextExtentPoint32W", "Ptr", screenDC, "Str", text
-            , "Int", StrLen(text), "Ptr", size, "Int"))
-            throw Error("Could not measure the Sticky category label text.")
-        width := Max(UiS(36), NumGet(size, 0, "Int") + UiS(20))     ; + the two rounded ends
-        widthCache[cacheKey] := width
-        return width
-    } finally {
-        if (oldFont)
-            DllCall("gdi32\SelectObject", "Ptr", screenDC, "Ptr", oldFont, "Ptr")
-        if (font)
-            DllCall("gdi32\DeleteObject", "Ptr", font, "Int")
-        DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDC, "Int")
-    }
-}
-
 GetStickyTileTransparentColor(entries)
 {
     colors := Map()
@@ -6884,62 +5070,6 @@ GetStickyTileTransparentColor(entries)
         candidate += 1
     }
     throw Error("Could not choose a transparent background color for the Sticky palette.")
-}
-
-FindBrushCategoryPanel(categoryId)
-{
-    return FindRebelleElement({AutomationId: categoryId})
-}
-
-FindRebelleElement(condition)
-{
-    global NavWinExe
-
-    for hwnd in WinGetList("ahk_group " . NavWinExe) {
-        try {
-            root := UIA.ElementFromHandle(hwnd)
-            element := root.FindFirst(condition)
-            if (element)
-                return element
-        } catch {
-        }
-    }
-    return ""
-}
-
-GetBrushCategoryButtonId(category)
-{
-    if (!RegExMatch(category, "(?:^|_)PAINT_(.+)$", &match))
-        return ""
-
-    buttonSuffix := ""
-    for word in StrSplit(match[1], "_")
-        buttonSuffix .= StrUpper(SubStr(word, 1, 1)) . StrLower(SubStr(word, 2))
-    return "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonPaint" . buttonSuffix
-}
-
-GetBrushGroupName(brush)
-{
-    global NavWinExe
-
-    categoryId := "MainWindow.DockBrushes.PanelBrushPresets.frameToolSettings.FRAME_" . brush.category
-    for hwnd in WinGetList("ahk_group " . NavWinExe) {
-        try {
-            root := UIA.ElementFromHandle(hwnd)
-            categoryPanel := root.FindFirst({AutomationId: categoryId})
-            if (!categoryPanel)
-                continue
-            brushItem := FindBrushListItem(categoryPanel, brush.name)
-            if (!brushItem)
-                continue
-            groupContainer := brushItem.Parent.Parent
-            groupHeader := groupContainer.FindFirst({Type: "Text"})
-            if (groupHeader)
-                return groupHeader.Name
-        } catch {
-        }
-    }
-    return ""
 }
 
 CacheCurrentBrush(brush, navHwnd, searchedAllWindows := false)
@@ -6965,15 +5095,6 @@ CacheCurrentBrush(brush, navHwnd, searchedAllWindows := false)
 
 #HotIf
 
-#HotIf XYGestureActive
-
-~*LButton Up::
-{
-    FinishXYGesture()
-}
-
-#HotIf
-
 #HotIf WinActive("ahk_group " . NavWinExe) and !IsMouseOverStickyTile()
 
 ~LButton Up::
@@ -6987,64 +5108,6 @@ CacheCurrentBrush(brush, navHwnd, searchedAllWindows := false)
 }
 
 #HotIf
-
-; =====================================
-; PANEL INTERACTION REFRESH
-; =====================================
-PanelInteractionRefresh()
-{
-    global WaterEl, OpacityEl, LastToolId
-    global SyncAwaitingGesture
-    WaterEl := ""
-    OpacityEl := ""
-    LastToolId := ""
-    SyncAwaitingGesture := false
-
-    hwnd := GetNavWindowHwnd()
-    if (hwnd)
-        RefreshUiAState(hwnd)
-}
-
-IsPointInPaintModesPanel(x, y)
-{
-    panel := FindRebelleElement({
-        AutomationId: "MainWindow.DockTools.PanelBrushes.frame.framePaintModes"
-    })
-    if (panel) {
-        try {
-            for button in panel.FindAll({}) {
-                try {
-                    if (InStr(button.AutomationId,
-                        "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonPaint") != 1
-                        || button.IsOffscreen)
-                        continue
-                    r := button.BoundingRectangle
-                    if (x >= r.l && x <= r.r && y >= r.t && y <= r.b)
-                        return true
-                } catch {
-                }
-            }
-        } catch {
-        }
-    }
-
-    try {
-        element := UIA.ElementFromPoint(x, y)
-        Loop 10 {
-            automationId := element.AutomationId
-            if (InStr(automationId,
-                "MainWindow.DockTools.PanelBrushes.frame.framePaintModes.buttonPaint") = 1)
-                return true
-
-            element := element.Parent
-            if (!element)
-                break
-        }
-    } catch {
-    }
-
-    return false
-}
 
 ExitStickyAfterBrushCategoryClick()
 {
@@ -7075,254 +5138,16 @@ ExitStickyAfterBrushCategoryClick()
     SetTimer SyncDotColor, 450
 }
 
-TrackXYGesture()
-{
-    global XYGestureActive, MiniPadVisible, XYGestureMiniTileRelative
-    global MiniTilePadGesture
-    if (!XYGestureActive)
-        return
-
-    if !IsPhysicalLButtonDown() {
-        if (XYGestureMiniTileRelative && IsObject(MiniTilePadGesture)
-            && (MiniTilePadGesture.phase = "previewing"
-                || MiniTilePadGesture.phase = "released")) {
-            MouseGetPos &releaseX, &releaseY
-            QueueMiniTilePadGestureFinish(MiniTilePadGesture, releaseX, releaseY)
-            return
-        }
-        FinishXYGesture()
-        return
-    }
-
-    MouseGetPos &x, &y
-    if (!XYGestureActive)
-        return
-
-    if (!MiniPadVisible)
-        return
-
-    if (XYGestureMiniTileRelative) {
-        UpdateMiniTilePadXYGesture(x, y)
-        return
-    }
-
-    ; the drag keeps working outside the square: the position is clamped to its edges
-    state := GetXYPositionFast(x, y, &pctX, &pctY, true)
-    if (XYGestureActive && state = "zone")
-        UpdateXYGesturePoint(x, y, pctX, pctY)
-}
-
-UpdateMiniTilePadXYGesture(x, y, allowAfterRelease := false)
-{
-    global MiniPadSize, XYGestureMiniTileStartX, XYGestureMiniTileStartY
-    global XYGestureMiniTileStartWater, XYGestureMiniTileStartOpacity
-    global PendingValid, PendingWater, PendingOpacity
-
-    zone := Max(1, MiniPadSize - 2)
-    water := Max(1, Min(100, Round(XYGestureMiniTileStartWater
-        + (x - XYGestureMiniTileStartX) * 100 / zone)))
-    opacity := Max(1, Min(100, Round(XYGestureMiniTileStartOpacity
-        + (y - XYGestureMiniTileStartY) * 100 / zone)))
-
-    if (PendingValid && water = PendingWater && opacity = PendingOpacity)
-        return
-    if (!PendingValid && water = XYGestureMiniTileStartWater
-        && opacity = XYGestureMiniTileStartOpacity)
-        return
-
-    UpdateXYGesturePoint(x, y, water - 1, opacity - 1, allowAfterRelease)
-}
-
-BeginXYGestureAxisLock(x, y, pctX, pctY)
-{
-    global XYShiftLockActive, XYShiftLockAxis
-    global XYShiftStartX, XYShiftStartY, XYShiftStartPctX, XYShiftStartPctY
-    global XYShiftStartWater, XYShiftStartOpacity
-    global MiniPadVisible
-
-    XYShiftLockActive := GetKeyState("Shift", "P")
-    XYShiftLockAxis := ""
-    if (!XYShiftLockActive)
-        return
-
-    XYShiftStartX := x
-    XYShiftStartY := y
-    XYShiftStartPctX := pctX
-    XYShiftStartPctY := pctY
-    if (MiniPadVisible)
-        GetMiniPadValues(&padColor, &XYShiftStartWater, &XYShiftStartOpacity)
-    else {
-        XYShiftStartWater := ReadWater()
-        XYShiftStartOpacity := ReadOpacity()
-    }
-}
-
-ConstrainXYGestureAxis(x, y, &pctX, &pctY)
-{
-    global XYShiftLockActive, XYShiftLockAxis
-    global XYShiftStartX, XYShiftStartY, XYShiftStartPctX, XYShiftStartPctY
-    global XYShiftStartWater, XYShiftStartOpacity
-
-    if (!XYShiftLockActive)
-        return
-
-    if (XYShiftLockAxis = "") {
-        dx := Abs(x - XYShiftStartX)
-        dy := Abs(y - XYShiftStartY)
-        if (Max(dx, dy) >= 5)
-            XYShiftLockAxis := dx >= dy ? "horizontal" : "vertical"
-    }
-
-    if (XYShiftLockAxis = "horizontal") {
-        pctX := XYShiftStartWater - 0.5 + (pctX - XYShiftStartPctX)
-        pctY := XYShiftStartOpacity - 0.5
-    } else if (XYShiftLockAxis = "vertical") {
-        pctX := XYShiftStartWater - 0.5
-        pctY := XYShiftStartOpacity - 0.5 + (pctY - XYShiftStartPctY)
-    } else {
-        pctX := XYShiftStartWater - 0.5
-        pctY := XYShiftStartOpacity - 0.5
-    }
-}
-
-UpdateXYGesturePoint(x, y, pctX, pctY, allowAfterRelease := false)
-{
-    global PendingValid, PendingX, PendingY, PendingWater, PendingOpacity, XYGestureActive
-    global DotDiameter, DotOuterWidth
-    global XYShiftLockActive, MiniPadVisible
-
-    if (!XYGestureActive && !allowAfterRelease)
-        return
-
-    ConstrainXYGestureAxis(x, y, &pctX, &pctY)
-    PendingWater := Max(1, Min(100, Floor(pctX) + 1))
-    PendingOpacity := Max(1, Min(100, Floor(pctY) + 1))
-    if (!MiniPadVisible && CurrentToolHasNoWater())
-        PendingWater := 0               ; brush without Water field: the X axis is ignored
-    PendingX := x
-    PendingY := y
-    PendingValid := true
-    ; the dot sits on the exact value position (Shift lock, or pointer outside the
-    ; square while dragging)
-    if (GetDotPosFromValues(PendingWater, PendingOpacity, &dotX, &dotY)) {
-        PendingX := dotX
-        PendingY := dotY
-    }
-    if (MiniPadVisible)
-        GetMiniPadValues(&padColor, &padWater, &padOpacity)
-    UpdateDot(PendingX, PendingY, PendingOpacity, MiniPadVisible ? padColor : "")
-    RaiseXYPadDragGuard()
-    ; same value tooltip as the Big squares
-    ; shown right under the dot, roughly centered on it
-    ToolTip((PendingWater > 0 ? "Water " . PendingWater . "  /  " : "") . "Opacity " . PendingOpacity
-        , Integer(PendingX) - 65, Integer(PendingY) + DotDiameter // 2 + DotOuterWidth + 6)
-    SetTimer ClearBigStickyGestureTip, 0
-    SetTimer ClearBigStickyGestureTip, -500
-    ShowXYColorSquare(PendingOpacity, "waterOpacityPad")
-}
-
-FinishXYGesture(finalPosition := "")
-{
-    global XYGestureActive, PendingValid, PendingX, PendingY
-    global PendingWater, PendingOpacity, SyncAwaitingGesture
-    global SyncExpectedWater, SyncExpectedOpacity, SyncExpectedToolId
-    global LastToolId, IgnorePanelRefreshUntil
-    global XYShiftLockActive, XYShiftLockAxis
-    global MiniPadVisible, XYGestureMiniTileRelative, MiniPadSourceKey, ActiveStickyKey
-
-    HideXYPadDragGuard()
-    if (!XYGestureActive)
-        return
-
-    if (PendingValid) {
-        SyncExpectedWater := -1
-        SyncExpectedOpacity := -1
-        SyncExpectedToolId := LastToolId
-        SyncAwaitingGesture := true
-        IgnorePanelRefreshUntil := A_TickCount + 350
-    }
-
-    XYGestureActive := false
-    SetTimer TrackXYGesture, 0
-
-	
-    if (IsObject(finalPosition)) {
-        x := finalPosition.x
-        y := finalPosition.y
-    } else {
-        MouseGetPos &x, &y
-    }
-    if (MiniPadVisible && XYGestureMiniTileRelative) {
-        UpdateMiniTilePadXYGesture(x, y, true)
-    } else if (MiniPadVisible) {
-        state := GetXYPositionFast(x, y, &pctX, &pctY, true)
-        if (state = "zone")
-            UpdateXYGesturePoint(x, y, pctX, pctY, true)
-    }
-
-    if (PendingValid) {
-        SyncExpectedWater := PendingWater
-        SyncExpectedOpacity := PendingOpacity
-        SyncExpectedToolId := LastToolId
-        if (MiniPadVisible)
-            GetMiniPadValues(&padColor, &padWater, &padOpacity)
-        UpdateDot(PendingX, PendingY, PendingOpacity, MiniPadVisible ? padColor : "")
-        if (MiniPadVisible && MiniPadSourceKey != "" && MiniPadSourceKey != ActiveStickyKey) {
-            ; Sticky pad on a Sticky that is not active: keep the dragged values, then select it
-            ; (the recall writes its stored water/opacity into the brush), like Big.
-            CommitMiniPadValues(PendingWater, PendingOpacity)
-            recallKey := MiniPadSourceKey, recallHwnd := GetNavWindowHwnd()
-            recallColor := GetStickyPaletteDotColor(recallKey)
-            SetTimer (*) => RecallStickyBrush(recallKey, recallHwnd, false, recallColor), -1
-        } else {
-            WriteBrushValues(PendingWater, PendingOpacity)
-            if (MiniPadVisible)
-                CommitMiniPadValues(PendingWater, PendingOpacity)
-            else
-                SaveActiveStickyValues(PendingWater, PendingOpacity)
-        }
-        SyncExpectedWater := PendingWater
-        SyncExpectedOpacity := PendingOpacity
-        SyncExpectedToolId := LastToolId
-        SyncAwaitingGesture := true
-        SetTimer HideXYColorSquare, -500
-    } else {
-        HideXYColorSquare()
-		
-    }
-    PendingValid := false
-    XYGestureMiniTileRelative := false
-    XYShiftLockActive := false
-    XYShiftLockAxis := ""
-
-    ; Done last: UpdateXYGesturePoint above re-displays the value tooltip and re-arms its timer
-    SetTimer ClearBigStickyGestureTip, 0
-    ToolTip()                                     ; value tooltip stops as soon as the click is released
-}
-
-SaveActiveStickyValues(water, opacity)
-{
-    global ActiveStickyKey, StickyBrushValues
-
-    if (ActiveStickyKey = "" || !StickyBrushValues.Has(ActiveStickyKey))
-        return
-    StickyBrushValues[ActiveStickyKey] := {
-        water: Max(0, Min(100, Integer(water))),
-        opacity: Max(0, Min(100, Integer(opacity)))
-    }
-    SaveStickyPresets()
-}
-
 ; =====================================
 ; WATCHDOG
 ; =====================================
 Watchdog()
 {
     static wasActive := false, hotkeysSuspended := false, lastActive := 0
-    global NavWinExe, DotGui, LastDotSyncKey, XYGestureActive
+    global NavWinExe, DotGui, LastDotSyncKey
 
     hwnd := WinActive("ahk_group " . NavWinExe)
-	if (IsPointerButtonDown() || IsBigStickyGestureActive() || XYGestureActive)
+    if (IsPointerButtonDown() || IsBigStickyGestureActive())
         return
     if (!hwnd) {
         HideStickyTileGui()
@@ -7333,13 +5158,11 @@ Watchdog()
             SetTimer Watchdog, 100
             SetTimer SyncDotColor, 0
             SetTimer BigStickyPollClick, 0
-            if (!XYGestureActive)
-                SetTimer TrackXYGesture, 0
             LastDotSyncKey := ""
             if (DotGuiWindowExists())
                 DotGui.Hide()
         }
-        if (!XYGestureActive && !IsPointerButtonDown() && !hotkeysSuspended) {
+        if (!IsPointerButtonDown() && !hotkeysSuspended) {
             Suspend(true)
             hotkeysSuspended := true
         }
@@ -7355,8 +5178,6 @@ Watchdog()
         SetTimer Watchdog, 350
         SetTimer SyncDotColor, 450
         SetTimer BigStickyPollClick, 30
-        if (XYGestureActive && IsPointerButtonDown())
-            SetTimer TrackXYGesture, 20
     }
 
     if (IsPointerButtonDown() || IsBigStickyGestureActive())
@@ -7528,9 +5349,8 @@ SetMiniPadSource(key)
         return
     MiniPadSourceKey := key
     MiniPadTintColor := GetStickyPaletteDotColor(key)
-    LastDotSyncKey := ""
-    MiniPadLastDotColor := ""
-    MiniPadLastDotAppliedColor := ""
+    LastDotSyncKey := ""       ; the dot is rebuilt only if its colors really differ (see MoveDotToPad)
+    RegisterMiniPadSurface()
 }
 
 GetMiniPadValues(&color, &water, &opacity)
@@ -7553,33 +5373,13 @@ GetMiniPadValues(&color, &water, &opacity)
     opacity := StickyBrushValues[MiniPadSourceKey].opacity
 }
 
-CommitMiniPadValues(water, opacity)
-{
-    global MiniPadSourceKey, StickyBrushValues
-    global LastDotSyncKey, MiniPadLastDotColor, MiniPadLastDotAppliedColor
-
-    water := Max(0, Min(100, Integer(water)))
-    opacity := Max(0, Min(100, Integer(opacity)))
-    if (MiniPadSourceKey != "" && StickyBrushValues.Has(MiniPadSourceKey)) {
-        values := StickyBrushValues[MiniPadSourceKey]
-        if (values.water > 0)
-            values.water := water
-        values.opacity := opacity
-        StickyBrushValues[MiniPadSourceKey] := values
-    }
-    LastDotSyncKey := ""
-    MiniPadLastDotColor := ""
-    MiniPadLastDotAppliedColor := ""
-    SaveStickyPresets()
-}
-
 UpdateBigStickyColorFromHex(color, commit := false)
 {
     global StickyDisplayMode, CachedBrushInfo, StickyColors, StickyGlobalTileKey, GlobalTileSelected
 
     ; Same in Big and Mini: the Sticky / Global pads follow the color panel while it is dragged
     if (!RegExMatch(color, "i)^[0-9a-f]{6}$")
-        || !IsObject(CachedBrushInfo) || BigInfluenceKey != "")     ; not during an influence drag
+        || !IsObject(CachedBrushInfo) || IsBigInfluenceActive())     ; not during an influence drag
         return
 
     color := StrUpper(color)
@@ -7619,30 +5419,99 @@ SetGlobalPaletteResult(color, commit := false, replaceInfluence := true)
 }
 
 ; Applies the same origin/result/influence transitions to Global and Sticky palettes.
+; Multi mix: does a color change made in Rebelle go to the origin? (see SetPaletteResultCore)
+TargetsOrigin(key, originColor)
+{
+    global PadTargetZone, StickyPaletteResults
+
+    zone := PadTargetZone.Has(key) ? PadTargetZone[key] : "influence"
+    if (zone = "origin")
+        return true
+    if (zone != "result")
+        return false
+    ; result zone: only while it is still the origin (no mix), where it is the same color as the origin
+    return !StickyPaletteResults.Has(key) || NormalizeStickyHexColor(StickyPaletteResults[key]) = originColor
+}
+
+; New origin color of a pad: the Sticky color, or the Global color for Global.
+SetPadOriginColor(key, color)
+{
+    global StickyGlobalTileKey, GlobalColor, StickyColors
+
+    if (key = StickyGlobalTileKey)
+        GlobalColor := color
+    else if (StickyColors.Has(key))
+        StickyColors[key] := color
+}
+
+; A color change made in Rebelle (color panel, Alt + click on the canvas, HEX field) lands here.
+;
+; Where the color comes from: RebelleHost.ahk reads the HEX field by UIA (ReadHexColorFast / TryReadCurrentHex)
+; and writes it back (ApplyGlobalColor / ApplyStickyColor). Callers, all in this file:
+;   - TrackColorDrag (every 25 ms while the color panel is dragged) -> UpdateBigStickyColorFromHex
+;   - the sync of Watchdog (every 100 ms), for a Sticky
+;   - MirrorGlobalColorFromLive, for an anodyne brush feeding Global
+; Two readers see the same change, so every branch below must give the same result when called twice
+; with the same color.
+;
+; The pad has three zones: origin | result | influence (35 / 35 / 30, PadRender.ahk). A change made in Rebelle
+; replaces the INFLUENCE; the result is the mix and only a Shift + drag changes it (Multi mix),
+; except in Simple mix where a new influence resets the result to the origin.
+; Multi mix only: the zone clicked last (PadTargetZone, set by SelectStickyPaletteColor; the dot shows which
+; color is the current one) decides what the change replaces:
+;   - origin zone: the ORIGIN (StickyColors / GlobalColor), the result (the mix) stays as it is;
+;   - origin or result zone while no mix exists (result = origin): origin AND result, they are the same color;
+;   - influence zone, or result zone holding a mix: the influence.
+; Simple mix always works on the influence.
+;   originColor : the left color (Sticky color, or Global color)
+;   color       : the new color read from Rebelle
 SetPaletteResultCore(key, color, originColor, commit, replaceInfluence)
 {
     global StickyPaletteResults, StickyInfluenceColors
-    global StickyPaletteSelectionKey, StickyPaletteSelectionColor
+    global StickyPaletteSelectionKey, StickyPaletteSelectionColor, SimpleOrMultiMix
 
     if (!RegExMatch(color, "i)^[0-9a-f]{6}$"))
         return false
     color := StrUpper(color)
     originColor := NormalizeStickyHexColor(originColor)
+    ; a real change of color ends the selection made by a click on a zone
     if (StickyPaletteSelectionKey = key)
         StickyPaletteSelectionKey := "", StickyPaletteSelectionColor := ""
 
-    if (replaceInfluence && StickyInfluenceColors.Has(key)) {
+    if (replaceInfluence && StickyInfluenceColors.Has(key) && SimpleOrMultiMix = "Multi"
+        && TargetsOrigin(key, originColor)) {
+        ; Multi mix, zone clicked = origin (or the result while it is still the origin)
+        hasMix := StickyPaletteResults.Has(key) && NormalizeStickyHexColor(StickyPaletteResults[key]) != originColor
+        SetPadOriginColor(key, color)
+        if (!hasMix)
+            StickyPaletteResults[key] := color      ; no mix: the result is the origin, it follows
+    } else if (replaceInfluence && StickyInfluenceColors.Has(key)) {
+        ; Pad already showing three colors
         if (color = originColor) {
+            ; back to the origin color: the pad is single-colored again
             if (StickyPaletteResults.Has(key))
                 StickyPaletteResults.Delete(key)
             StickyInfluenceColors.Delete(key)
+        } else if (SimpleOrMultiMix = "Multi") {
+            ; Multi mix: the result (the mix) stays as it is, only the influence changes
+            if (!StickyPaletteResults.Has(key))
+                StickyPaletteResults[key] := originColor
+            StickyInfluenceColors[key] := color
         } else {
-            StickyPaletteResults[key] := color
+            ; Simple mix: a new influence resets the result to the origin (origin | origin | influence),
+            ; as when a single-colored pad becomes two-colored
+            StickyPaletteResults[key] := originColor
             StickyInfluenceColors[key] := color
         }
     } else if (color = originColor && !StickyInfluenceColors.Has(key)) {
+        ; single-colored pad, color unchanged: nothing to keep
         if (StickyPaletteResults.Has(key))
             StickyPaletteResults.Delete(key)
+    } else if (replaceInfluence && !StickyInfluenceColors.Has(key)) {
+        ; single-colored pad modified in Rebelle: only the influence takes the new color,
+        ; the result stays the origin (the mix starts from there)
+        StickyPaletteResults[key] := originColor
+        StickyInfluenceColors[key] := color
     } else {
         StickyPaletteResults[key] := color
     }
@@ -7689,162 +5558,6 @@ MirrorGlobalColorFromLive(brushKey, hex)
     return changed
 }
 
-GetColorDragTarget()
-{
-    global ColorPanelId, MixingPaletteCanvasId
-
-    MouseGetPos &x, &y
-    try {
-        element := UIA.ElementFromPoint(x, y)
-        Loop 12 {
-            if (!element)
-                break
-            if (element.AutomationId = MixingPaletteCanvasId)
-                return "mixingPalette"
-            if (element.AutomationId = ColorPanelId)
-                return "colorPanel"
-            element := element.Parent
-        }
-    } catch {
-    }
-
-    try {
-        hwnd := GetNavWindowHwnd()
-        if (!hwnd)
-            return ""
-        root := UIA.ElementFromHandle(hwnd)
-        canvas := root.FindFirst({AutomationId: MixingPaletteCanvasId})
-        if (canvas && !canvas.IsOffscreen) {
-            rect := canvas.BoundingRectangle
-            if (rect && x >= rect.l && x < rect.r && y >= rect.t && y < rect.b)
-                return "mixingPalette"
-        }
-    } catch {
-    }
-    return ""
-}
-
-; =====================================
-; UIA STATE REFRESH
-; =====================================
-RefreshUiAState(hwnd)
-{
-    global WaterEl, OpacityEl
-    global LastToolId
-
-    toolId := GetCurrentToolId()
-    if (toolId != "" && toolId != LastToolId) {
-        LastToolId := toolId
-        WaterEl := ""
-        OpacityEl := ""
-    }
-
-    if (PropsElementsMissing())
-        EnsurePropsElements()
-
-    EnsureHexElement()
-}
-
-; =====================================
-; CURRENT TOOL DETECTION
-; =====================================
-GetCurrentToolId(hwnd := 0, searchAllWindows := false, knownRoot := "")
-{
-    global NavWinExe, PropsPanelId, PropsWaterSuffix, PropsOpacitySuffix
-    if (!hwnd)
-        hwnd := GetNavWindowHwnd()
-    if (!hwnd)
-        return ""
-
-    panelHwnds := searchAllWindows ? WinGetList("ahk_group " . NavWinExe) : [hwnd]
-    try {
-        for panelHwnd in panelHwnds {
-            try {
-                root := (panelHwnd = hwnd && knownRoot) ? knownRoot : UIA.ElementFromHandle(panelHwnd)
-                panel := root.FindFirst({AutomationId: PropsPanelId})
-                if (!panel)
-                    continue
-
-                for child in panel.FindAll({}) {
-                    if (child.IsOffscreen)
-                        continue
-                    id := GetPropsToolId(child.AutomationId)
-                    if (!id)
-                        continue
-
-                    nameAutomationId := InStr(id, ".PanelControlsCombined_")
-                        ? id . ".framePresetName.labelPresetName"
-                        : id . ".frameToolSettings.labelPresetName"
-                    nameElement := panel.FindFirst({AutomationId: nameAutomationId})
-                    if (nameElement && !nameElement.IsOffscreen && Trim(nameElement.Name) != "")
-                        return id
-
-                    waterSpin := panel.FindFirst({AutomationId: id . PropsWaterSuffix})
-                    opacitySpin := panel.FindFirst({AutomationId: id . PropsOpacitySuffix})
-                    if ((waterSpin && !waterSpin.IsOffscreen) || (opacitySpin && !opacitySpin.IsOffscreen))
-                        return id
-                }
-            } catch {
-            }
-        }
-    } catch {
-    }
-    return ""
-}
-
-; Name of the selected ListItem inside a brush list panel ("" if none). Visible rows first,
-; then rows hidden in a collapsed group.
-GetSelectedListItemName(panel)
-{
-    if (!panel)
-        return ""
-    items := ""
-    try items := panel.FindAll({Type: "ListItem", SelectionItemIsSelected: true})
-    if (!IsObject(items))
-        return ""
-    hiddenName := ""
-    for item in items {
-        try {
-            itemName := Trim(item.Name)
-            if (itemName = "")
-                continue
-            if (!item.IsOffscreen)
-                return itemName
-            if (hiddenName = "")
-                hiddenName := itemName
-        } catch {
-        }
-    }
-    return hiddenName
-}
-
-; Exact (never substring) lookup of a ListItem by brush name inside a panel.
-FindBrushListItem(panel, name)
-{
-    wanted := NormalizeBrushName(name)
-    if (!panel || wanted = "")
-        return ""
-    ; Fast path: UIA name search, accepted only when the name is exactly the wanted one.
-    try {
-        item := panel.FindFirst({Name: name, Type: "ListItem"})
-        if (item && NormalizeBrushName(item.Name) = wanted)
-            return item
-    } catch {
-    }
-    ; A short name can hit a longer one first ("Ink" / "Ink Pen"): scan for the exact match.
-    try {
-        for item in panel.FindAll({Type: "ListItem"}) {
-            try {
-                if (NormalizeBrushName(item.Name) = wanted)
-                    return item
-            } catch {
-            }
-        }
-    } catch {
-    }
-    return ""
-}
-
 ; Maps the name of the selected Favorites item back to the brush identity stored with its Sticky.
 FindStickyIdentityByFavoriteName(category, favoriteName)
 {
@@ -7861,312 +5574,6 @@ FindStickyIdentityByFavoriteName(category, favoriteName)
             return info
     }
     return ""
-}
-
-; Full name of the brush currently selected, read from the lists only (never from the Properties
-; label). Searches every Rebelle window, so it works with docked and floating panels.
-;   source "list"     : selected item of the category list
-;   source "favorite" : selected item of Favorites (a Sticky brush); favoriteName = its full name,
-;                       and the returned name/key follow the Sticky stored for that Favorites brush
-; Only the periodic read of SyncDotColor uses the cache; every other caller keeps the plain search
-; (script-driven changes are not physical input, so a cached "absent" could be stale for them).
-GetBrushListPanel(panelId, periodic, hwnd := 0, knownRoot := "")
-{
-    if (periodic)
-        return FindBrushListPanelCached(panelId)
-
-    ; Docked panels usually share the Properties window tree; search it before all Rebelle windows.
-    if (knownRoot) {
-        try {
-            panel := knownRoot.FindFirst({AutomationId: panelId})
-            if (panel)
-                return panel
-        } catch {
-        }
-    } else if (hwnd) {
-        try {
-            root := UIA.ElementFromHandle(hwnd)
-            panel := root.FindFirst({AutomationId: panelId})
-            if (panel)
-                return panel
-        } catch {
-        }
-    }
-    return FindBrushCategoryPanel(panelId)
-}
-
-; Same result as FindBrushCategoryPanel, for the periodic brush read only. A found panel is reused
-; while its UIA element is alive (no search of the whole tree each read); a panel found absent is
-; remembered until the next physical input or SyncIdleSafetyMs. Other code keeps the plain search.
-FindBrushListPanelCached(panelId)
-{
-    global BrushListPanelCache, BrushListPanelMissTick, SyncIdleSafetyMs
-
-    if (BrushListPanelCache.Has(panelId)) {
-        panel := BrushListPanelCache[panelId]
-        try {
-            offscreen := panel.IsOffscreen    ; throws when the element no longer exists
-            return panel
-        } catch {
-            BrushListPanelCache.Delete(panelId)
-        }
-    }
-    if (BrushListPanelMissTick.Has(panelId)) {
-        missAge := A_TickCount - BrushListPanelMissTick[panelId]
-        if (missAge < SyncIdleSafetyMs && A_TimeIdlePhysical >= missAge)
-            return ""
-        BrushListPanelMissTick.Delete(panelId)
-    }
-    panel := FindBrushCategoryPanel(panelId)
-    if (panel) {
-        BrushListPanelCache[panelId] := panel
-        return panel
-    }
-    BrushListPanelMissTick[panelId] := A_TickCount
-    return ""
-}
-
-ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hwnd := 0, knownRoot := "")
-{
-    global BrushListPrevL, BrushListPrevF, BrushListLastSource
-
-    source := ""
-    favoriteName := ""
-
-    lname := "", lvis := false, fname := ""
-    try {
-        lpanel := GetBrushListPanel(GetBrushCategoryPanelId(category), periodic, hwnd, knownRoot)
-        lname := GetSelectedListItemName(lpanel)
-        lvis := (lname != "") && !lpanel.IsOffscreen
-    } catch {
-    }
-    try {
-        ; Favorites keeps its selection while another category is shown: only a visible panel counts.
-        fpanel := GetBrushListPanel(GetBrushCategoryPanelId("FAVORITE"), periodic, hwnd, knownRoot)
-        if (fpanel && !fpanel.IsOffscreen)
-            fname := GetSelectedListItemName(fpanel)
-    } catch {
-    }
-
-    ; A brush and its Favorites copy have the same name: which list holds the selection decides
-    ; whether it is the original brush (no Sticky) or a Sticky's copy.
-    pick := ""
-    if (lname != "" && fname = "")
-        pick := "list"
-    else if (fname != "" && lname = "")
-        pick := "favorite"
-    else if (lname != "" && fname != "") {
-        if (!lvis)
-            pick := "favorite"       ; category list hidden, Favorites visible
-        else {
-            ; both visible: the one whose selection just changed is the current one
-            lchanged := (lname != BrushListPrevL), fchanged := (fname != BrushListPrevF)
-            pick := (lchanged != fchanged) ? (lchanged ? "list" : "favorite") : BrushListLastSource
-        }
-    }
-    BrushListPrevL := lname, BrushListPrevF := fname
-    if (pick = "")
-        return ""
-    BrushListLastSource := pick
-    source := pick
-    if (pick = "list")
-        return lname
-    favoriteName := fname
-    stored := FindStickyIdentityByFavoriteName(category, fname)
-    return IsObject(stored) ? stored.name : fname
-}
-
-GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
-{
-    global NavWinExe, PropsPanelId, LastToolId, WaterEl, OpacityEl
-
-    if (!hwnd)
-        hwnd := GetNavWindowHwnd()
-    if (!hwnd)
-        return ""
-
-    panelHwnds := searchAllWindows ? WinGetList("ahk_group " . NavWinExe) : [hwnd]
-    for panelHwnd in panelHwnds {
-        try {
-            root := UIA.ElementFromHandle(panelHwnd)
-            toolId := GetCurrentToolId(panelHwnd, false, root)
-            if (!toolId)
-                continue
-
-            if (toolId != LastToolId) {
-                LastToolId := toolId
-                WaterEl := ""
-                OpacityEl := ""
-            }
-
-            panel := root.FindFirst({AutomationId: PropsPanelId})
-            if (!panel)
-                continue
-
-            nameAutomationId := InStr(toolId, ".PanelControlsCombined_")
-                ? toolId . ".framePresetName.labelPresetName"
-                : toolId . ".frameToolSettings.labelPresetName"
-            nameElement := panel.FindFirst({AutomationId: nameAutomationId})
-            if (!nameElement)
-                continue
-
-            if (!RegExMatch(toolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &match))
-                continue
-            category := match[1]
-
-            ; The Properties label is only a "something is displayed" marker and, at most, a
-            ; change detector: it is truncated by Rebelle, so it is never used as an identity.
-            labelToken := ""
-            try labelToken := Trim(nameElement.Name)
-
-            nameSource := ""
-            favoriteName := ""
-            brushName := ResolveSelectedBrushName(category, &nameSource, &favoriteName
-                , periodic, panelHwnd, root)
-            if (brushName = "") {
-                ; No brush list is on screen: keep the identity already known for this very
-                ; brush (same category, same label) instead of reading it from the label.
-                cached := IsObject(CachedBrushInfo) ? CachedBrushInfo : ""
-                if (IsObject(cached) && cached.HasOwnProp("labelToken") && cached.labelToken = labelToken
-                    && labelToken != "" && StrLower(cached.category) = StrLower(category)
-                    && cached.nameSource != "label") {
-                    brushName := cached.name
-                    nameSource := cached.nameSource
-                    if (cached.HasOwnProp("fullName"))
-                        favoriteName := cached.fullName
-                }
-            }
-            if (brushName = "") {
-                ; Last resort (nothing else known): the label. The result is flagged so that no
-                ; Sticky is created or looked up from this truncated name.
-                brushName := labelToken
-                nameSource := "label"
-            }
-            if (brushName = "")
-                continue
-
-            key := StrLower(category . "|" . brushName)
-            info := {category: category, name: brushName, key: key, hwnd: panelHwnd
-                , nameSource: nameSource, labelToken: labelToken}
-            if (favoriteName != "")
-                info.fullName := favoriteName
-            return info
-        } catch {
-            continue
-        }
-    }
-    return ""
-}
-
-; =====================================
-; WATER / OPACITY SPINBOXES
-; =====================================
-EnsurePropsElements()
-{
-    global WaterEl, OpacityEl
-    global PropsPanelId, PropsWaterSuffix, PropsOpacitySuffix
-    global LastToolId, NavWinExe
-
-    WaterEl := ""
-    OpacityEl := ""
-    for hwnd in WinGetList("ahk_group " . NavWinExe) {
-        try {
-            root := UIA.ElementFromHandle(hwnd)
-            panel := root.FindFirst({AutomationId: PropsPanelId})
-            if (!panel)
-                continue
-
-            for child in panel.FindAll({}) {
-                if (child.IsOffscreen)
-                    continue
-                toolId := GetPropsToolId(child.AutomationId)
-                if (!toolId)
-                    continue
-
-                waterSpin := ""
-                opacitySpin := ""
-                try waterSpin := panel.FindFirst({AutomationId: toolId . PropsWaterSuffix})
-                try opacitySpin := panel.FindFirst({AutomationId: toolId . PropsOpacitySuffix})
-                if (waterSpin && waterSpin.IsOffscreen)
-                    waterSpin := ""
-                if (opacitySpin && opacitySpin.IsOffscreen)
-                    opacitySpin := ""
-                ; Hidden controls can remain in UIA after switching to an opacity-only brush.
-                waterExists := waterSpin ? true : false
-                waterEdit := waterSpin ? waterSpin.FindFirst({Type: "Edit"}) : ""
-                opacityEdit := opacitySpin ? opacitySpin.FindFirst({Type: "Edit"}) : ""
-                if (!waterEdit && !opacityEdit)
-                    continue
-
-                LastToolId := toolId
-                WaterEl := waterEdit
-                OpacityEl := opacityEdit
-                NoteToolWaterScan(toolId, waterExists, opacityEdit ? true : false)
-                return true
-            }
-        }
-        catch {
-        }
-    }
-    return false
-}
-
-; Learns which brush categories have no Water field. A category is marked "no water" only
-; after two consecutive scans of its on-screen panel found the opacity field but no water
-; field at all; once a water field has been seen, the category is never downgraded.
-NoteToolWaterScan(toolId, waterExists, opacityFound)
-{
-    global CategoryHasWater, CategoryWaterAbsentScans
-
-    if (!RegExMatch(toolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &m))
-        return
-    category := m[1]
-    if (waterExists) {
-        CategoryHasWater[category] := true
-        CategoryWaterAbsentScans[category] := 0
-        return
-    }
-    if (!opacityFound)
-        return
-    if (CategoryHasWater.Has(category) && CategoryHasWater[category])
-        return
-    scans := (CategoryWaterAbsentScans.Has(category) ? CategoryWaterAbsentScans[category] : 0) + 1
-    CategoryWaterAbsentScans[category] := scans
-    if (scans >= 2)
-        CategoryHasWater[category] := false
-}
-
-CategoryHasNoWater(category)
-{
-    global CategoryHasWater
-
-    return CategoryHasWater.Has(category) && !CategoryHasWater[category]
-}
-
-CurrentToolHasNoWater()
-{
-    global LastToolId
-
-    if (RegExMatch(LastToolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &m))
-        return CategoryHasNoWater(m[1])
-    return false
-}
-
-; Both fields are needed, except for a tool known to have no Water field: its opacity field
-; alone is enough (no useless rescan every second).
-PropsElementsMissing()
-{
-    global WaterEl, OpacityEl
-
-    return !OpacityEl || (!WaterEl && !CurrentToolHasNoWater())
-}
-
-GetPropsToolId(automationId)
-{
-    if (!automationId || !RegExMatch(automationId,
-        "^(.*\.PanelControls(?:Combined|Horizontal|Vertical)_[^.]+)", &match))
-        return ""
-    return match[1]
 }
 
 ShowXYColorSquare(opacity, space := "", color := "")
@@ -8222,32 +5629,6 @@ ShowXYColorSquare(opacity, space := "", color := "")
     }
 }
 
-GetMainNavWindowHwnd()
-{
-    global NavWinExe
-
-    bestHwnd := 0
-    bestArea := 0
-    for hwnd in WinGetList("ahk_group " . NavWinExe) {
-        if (!DllCall("IsWindowVisible", "Ptr", hwnd, "Int")
-            || DllCall("GetWindow", "Ptr", hwnd, "UInt", 4, "Ptr")
-            || WinGetMinMax("ahk_id " . hwnd) = -1)
-            continue
-
-        try {
-            WinGetPos(, , &width, &height, "ahk_id " . hwnd)
-        } catch {
-            continue
-        }
-        area := width * height
-        if (area > bestArea) {
-            bestArea := area
-            bestHwnd := hwnd
-        }
-    }
-    return bestHwnd
-}
-
 HideXYColorSquare(*)
 {
     global XYColorSquareGui, XYColorSquareVisible
@@ -8267,7 +5648,7 @@ SyncDotColor()
     static lastPropsRefresh := 0, lastSyncTick := 0, lastSyncSerial := -1, lastSeenSticky := ""
     global SyncIdleSafetyMs
     global NavWinExe, DotGui, DotDiameter, LastDotVisible, LastDotX, LastDotY, HexEl
-    global PureColor, AppliedColor, XYGestureActive, SyncAwaitingGesture
+    global PureColor, AppliedColor, SyncAwaitingGesture
     global SyncExpectedWater, SyncExpectedOpacity, SyncExpectedToolId, LastToolId
     global StickyColors, LastObservedBrushKey
     global SpreadStickyColorEnabled, StickySequenceActive, ReturnGlobalColor
@@ -8282,7 +5663,7 @@ SyncDotColor()
     global StickyPaletteResults, StickyInfluenceColors, StickyPaletteSelectionKey, StickyPaletteSelectionColor
     global StickyHoldActive, StickyHoldBrushKey, StickyHoldTempKey, StickyHoldReleasedTick, StickyHoldGraceMs
 
-    if (!WinActive("ahk_group " . NavWinExe) || XYGestureActive || IsPointerButtonDown()
+    if (!WinActive("ahk_group " . NavWinExe) || IsPointerButtonDown()
         || IsBigStickyGestureActive() || RecallDepth > 0)
         return
 
@@ -8442,11 +5823,11 @@ SyncDotColor()
         SetMiniPadSource(currentStickyId)
     }
     if (StickyDisplayMode = "Mini" && currentStickyId != "" && currentStickyId = MiniPadSourceKey
-        && RegExMatch(newPureColor, "i)^[0-9a-f]{6}$") && !MiniInfluenceActive)
+        && RegExMatch(newPureColor, "i)^[0-9a-f]{6}$") && !IsBigInfluenceActive())
         MiniPadTintColor := GetStickyPaletteDotColor(currentStickyId)
     refreshStickySquares := false
-    if (currentStickyId != "" && StickyColors.Has(currentStickyId) && !MiniInfluenceActive
-        && BigInfluenceKey = "" && RegExMatch(newPureColor, "i)^[0-9a-f]{6}$")) {
+    if (currentStickyId != "" && StickyColors.Has(currentStickyId) && !IsBigInfluenceActive()
+        && !IsBigInfluenceActive() && RegExMatch(newPureColor, "i)^[0-9a-f]{6}$")) {
         newPureColor := StrUpper(newPureColor)
         if (StickyPaletteSelectionKey = currentStickyId) {
             if (newPureColor != StickyPaletteSelectionColor) {
@@ -8512,9 +5893,13 @@ SyncDotColor()
     }
     padColor := StrUpper(NormalizeStickyHexColor(padColor))
     padAppliedColor := BlendColorWithWhite(padColor, padOpacity)
-    if (padColor != MiniPadLastDotColor || padAppliedColor != MiniPadLastDotAppliedColor
-        || !DotGuiWindowExists())
+    if (!DotGuiWindowExists())
         CreateDotGui(padColor, padAppliedColor, false)
+    else if (padColor != MiniPadLastDotColor || padAppliedColor != MiniPadLastDotAppliedColor) {
+        PaintDotWindow(DotGui.Hwnd, padColor, padAppliedColor)        ; in place, no new window
+        MiniPadLastDotColor := padColor
+        MiniPadLastDotAppliedColor := padAppliedColor
+    }
 
     UpdateMiniPadColor(padColor)
     syncKey := MiniPadSourceKey . "|" . padWater . "|" . padOpacity . "|" . padColor
@@ -8539,95 +5924,104 @@ SyncDotColor()
 }
 
 ; ---- Pipette ---------------------------------------------------------------------------------------
-; Alt + click on a Sticky (Mini tile, Big pad or its labels) or on Global: the CURRENT brush is dipped in
-; that paint. Only the paint is copied (color, water, opacity); the brush stays the same, with its own
-; size and behaviour. Nothing else is touched: the selection of Stickies is not changed.
-; "Water" and "Opacity" are the same two controls (spinboxWater / spinboxOpacity) in every category, even
-; if oils call them Oiliness and Loading. A tool that has no Water field (pencil, pastel, airbrush, marker)
-; simply ignores the water: WriteBrushValues only writes the fields that exist.
-; Alt + click = pipette. It runs once the double-click delay has passed without a second click, because
-; Alt + double click on the same Sticky is the DELETE gesture and must not be preceded by a pipette.
-; The second click of a double click calls CancelPendingPipette() (three places: Mini press, Big press and
-; the system double-click message). A later Alt + click on another Sticky replaces the pending one.
-SchedulePipette(key, color := "")
+; Alt + click: the paint under the pointer goes onto the CURRENT brush and into the selected pad (or Global),
+; like paint taken from a palette. Zone / tile / label: the color only. Dot: color + water + opacity.
+; The brush itself never changes (size and behaviour stay). The pad receives the color through
+; SetStickyPaletteResult, the call the sync makes too: Simple = influence; Multi = the zone targeted last
+; (origin / influence); never the mix. Same code for Big, Mini and Global.
+GetStickySourceColor(key)
 {
-    global PipettePendingKey, PipettePendingColor
+    global StickyGlobalTileKey, StickyColors
 
-    PipettePendingKey := key
-    PipettePendingColor := color
-    SetTimer RunPendingPipette, -(DllCall("GetDoubleClickTime", "UInt") + 40)
+    if (key = StickyGlobalTileKey)
+        return GetStickyPaletteDotColor(key)
+    return StickyColors.Has(key) ? StickyColors[key] : ""
 }
 
-CancelPendingPipette()
+GetStickyPadValues(key, &water, &opacity)
 {
-    global PipettePendingKey, PipettePendingColor
+    global StickyGlobalTileKey, GlobalWater, GlobalOpacity, StickyBrushValues
 
-    PipettePendingKey := ""
-    PipettePendingColor := ""
-    SetTimer RunPendingPipette, 0
+    water := 0, opacity := -1
+    if (key = StickyGlobalTileKey)
+        water := GlobalWater, opacity := GlobalOpacity
+    else if (StickyBrushValues.Has(key))
+        water := StickyBrushValues[key].water, opacity := StickyBrushValues[key].opacity
 }
 
-RunPendingPipette()
+; Writes water / opacity into a pad's stored values and moves its dot (the drag and the pipette share it).
+SetPadValues(key, water, opacity)
 {
-    global PipettePendingKey, PipettePendingColor
+    global StickyGlobalTileKey, StickyColors, StickyBrushValues, StickyPaletteResults, StickyInfluenceColors
+    global GlobalWater, GlobalOpacity, GlobalColor
 
-    key := PipettePendingKey
-    color := PipettePendingColor
-    PipettePendingKey := ""
-    PipettePendingColor := ""
-    if (key = "")
+    if (key = StickyGlobalTileKey) {
+        GlobalWater := water, GlobalOpacity := opacity
+        entry := {key: key, color: GlobalColor
+            , newColor: StickyPaletteResults.Has(key) ? StickyPaletteResults[key] : ""
+            , influenceColor: StickyInfluenceColors.Has(key) ? StickyInfluenceColors[key] : ""
+            , paletteLayout: true, dotColor: GetStickyPaletteDotColor(key)
+            , water: water, opacity: opacity}
+    } else {
+        values := StickyBrushValues[key]
+        values.water := water, values.opacity := opacity
+        StickyBrushValues[key] := values
+        entry := {key: key, color: StickyColors[key]
+            , newColor: StickyPaletteResults.Has(key) ? StickyPaletteResults[key] : ""
+            , dotColor: GetStickyPaletteDotColor(key), water: water, opacity: opacity}
+    }
+    bigDot := GetBigPadDot(key)
+    if IsObject(bigDot) {
+        UpdateBigStickyDot(bigDot, entry)
+        SyncMiniDotCache(bigDot)
+    }
+    return bigDot
+}
+
+StartPipette(color, water := 0, opacity := -1)
+{
+    SetTimer (*) => PipetteToSelected(color, water, opacity), -1     ; out of the mouse message
+}
+
+PipetteToSelected(color, water := 0, opacity := -1)
+{
+    global ActiveStickyKey, StickyColors, StickyGlobalTileKey, GlobalTileSelected
+    global StickyBrushValues, GlobalWater, RecallDepth, RecallSerial, WaterEl, OpacityEl, LastToolId
+
+    color := StrUpper(NormalizeStickyHexColor(color))
+    if (!RegExMatch(color, "i)^[0-9a-f]{6}$") || RecallDepth > 0 || IsBigInfluenceActive())
         return
-    PipetteStickyToCurrentBrush(key, GetNavWindowHwnd(), color)
-}
-
-PipetteStickyToCurrentBrush(key, hwnd, colorOverride := "")
-{
-    global StickyColors, StickyBrushValues, StickyGlobalTileKey
-    global GlobalColor, GlobalWater, GlobalOpacity, GlobalTileSelected
-    global StickyPaletteSelectionKey, StickyPaletteSelectionColor, MiniPadTintColor
-    global RecallDepth, RecallSerial
-
-    if (RecallDepth > 0)                          ; a recall or another pipette is running
+    hwnd := GetNavWindowHwnd()
+    if (!hwnd)
         return
+    ; Receiving pad: the selected Sticky, else Global when selected, else none (only Rebelle changes)
+    key := (ActiveStickyKey != "" && StickyColors.Has(ActiveStickyKey)) ? ActiveStickyKey
+        : (GlobalTileSelected ? StickyGlobalTileKey : "")
     RecallDepth += 1
     try {
-        water := 0, opacity := -1
-        if (key = StickyGlobalTileKey) {
-            color := GetStickyPaletteDotColor(StickyGlobalTileKey)
-            water := GlobalWater, opacity := GlobalOpacity
-        } else {
-            if (!StickyColors.Has(key))
-                return
-            color := StickyColors[key]
-            if (StickyBrushValues.Has(key)) {
-                water := StickyBrushValues[key].water
-                opacity := StickyBrushValues[key].opacity
-            }
-        }
-        if (colorOverride != "")
-            color := NormalizeStickyHexColor(colorOverride)
-
-        ; The paint only needs the color / opacity / water fields of the current tool, not a brush recognized
-        ; by the Sticky logic. When the tool has no color field, ApplyStickyColor says so.
         brush := GetCurrentBrushInfo(hwnd, true)
         target := IsObject(brush) ? brush : {name: "the current tool", category: ""}
-        if (!ApplyStickyColor(target, color))
+        if (!ApplyStickyColor(target, color))     ; a tool without color field says so, the pad is left alone
             return
-        targetStickyKey := IsObject(brush) ? GetStickyModeKey(brush) : ""
-        if (targetStickyKey != "") {
-            RememberStickyPaletteDotColor(targetStickyKey, color)
-            StickyPaletteSelectionKey := targetStickyKey
-            StickyPaletteSelectionColor := color
-            SetMiniPadSource(targetStickyKey)
-            MiniPadTintColor := GetStickyPaletteDotColor(targetStickyKey)
-            UpdateBigStickyColor(targetStickyKey, MiniPadTintColor)
-            MoveDotToPad(true)
-        } else if (IsObject(brush) && key != StickyGlobalTileKey && GlobalTileSelected) {
-            SetGlobalPaletteResult(color, true, true)
-            RefreshStickyTileRow()
+        if (key != "")
+            SetStickyPaletteResult(key, color, true, true)
+        if (opacity >= 0) {
+            if (key != "") {
+                ; a source or a target without Water keeps the target's water
+                tw := (key = StickyGlobalTileKey) ? GlobalWater
+                    : (StickyBrushValues.Has(key) ? StickyBrushValues[key].water : water)
+                water := (water = 0 || tw = 0) ? tw : water
+                SetPadValues(key, water, opacity)
+            }
+			; bind the fields of THIS tool first (as the sticky drag does), then write; water 0 = not written
+			if (IsObject(brush))
+                SetPropsElementsForCategory(brush.category)
+            if (!WriteBrushValues(water, opacity, !IsObject(brush)))
+                ShowOSD("Pipette: water / opacity not written.", 2500)
         }
-        if (opacity >= 0)
-            WriteBrushValues(water, opacity)      ; looks up the fields of the current tool; water 0 = not written
+		ShowOSD("Pipette: W " . water . "  O " . opacity . "  cat " . (IsObject(brush) ? brush.category : "?")
+            . "`nWaterEl " . (WaterEl ? "ok" : "none") . "  OpacityEl " . (OpacityEl ? "ok" : "none")
+            . "  tool " . LastToolId . "  key " . (key = "" ? "-" : key), 5000)
     } catch as err {
         ShowOSD("Pipette: " . err.Message, 3500)
     } finally {
@@ -8635,47 +6029,6 @@ PipetteStickyToCurrentBrush(key, hwnd, colorOverride := "")
         RecallSerial += 1
         SetTimer RefreshStickySyncLight, -1
     }
-}
-
-ApplyStickyColor(brush, color)
-{
-    global HexEl, PureColor
-
-    EnsureHexElement()
-    if (!HexEl) {
-        ShowOSD("Sticky color not applied: HEX field unavailable.", 3000)
-        return false
-    }
-
-    try {
-        currentValue := HexEl.Value
-    } catch as err {
-        HexEl := ""
-        ShowOSD("Sticky color not applied: cannot read HEX field.`n" . err.Message, 3500)
-        return false
-    }
-
-    if (currentValue && RegExMatch(currentValue, "i)#?([0-9a-f]{6})\b", &match)
-        && StrUpper(match[1]) = color) {
-        PureColor := color
-        return true
-    }
-
-    try {
-        HexEl.Value := color
-    } catch as err {
-        ShowOSD("Sticky color not applied to " . brush.name . ".`n" . err.Message, 3500)
-        return false
-    }
-
-    actualColor := ""
-    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
-        ShowOSD("HEX update could not be confirmed for " . brush.name
-            . ". Expected #" . color . (actualColor != "" ? ", read #" . actualColor : ""), 3500)
-        return false
-    }
-
-    return true
 }
 
 ; The memory of the sticky just left is dropped by every deliberate action (recall, new sticky, Global, ...).
@@ -8813,72 +6166,6 @@ IsStickyHoldKeyDown()
     return false
 }
 
-ApplyReturnGlobalColor(brush, color)
-{
-    global HexEl
-
-    EnsureHexElement()
-    if (!HexEl) {
-        ShowOSD("Global HEX not restored: HEX field unavailable.", 3000)
-        return false
-    }
-
-    try {
-        HexEl.Value := color
-    } catch as err {
-        ShowOSD("Global HEX not restored after " . brush.name . ".`n" . err.Message, 3500)
-        return false
-    }
-
-    actualColor := ""
-    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
-        ShowOSD("Global HEX restore could not be confirmed after " . brush.name
-            . ". Expected #" . color . (actualColor != "" ? ", read #" . actualColor : ""), 3500)
-        return false
-    }
-
-    return true
-}
-
-; Returns true when every value that could be written was written. With silent := true a
-; failure is not shown (the caller retries). On failure the cached property fields are
-; dropped, so the next lookup finds the current ones (panel floating <-> docked).
-WriteBrushValues(water, opacity, refresh := true, silent := false)
-{
-    global WaterEl, OpacityEl, LastWaterValue, LastOpacityValue, PropsElCache
-
-    ; water 0 = not applicable (brush without Water field): never written, never cached
-    if (water > 0)
-        LastWaterValue := Max(0, Min(100, Integer(water)))
-    LastOpacityValue := Max(0, Min(100, Integer(opacity)))
-    if (refresh)
-        EnsurePropsElements()
-
-    ok := true
-    if (WaterEl && water > 0) {
-        try {
-            WaterEl.Value := String(LastWaterValue)
-        } catch as err {
-            ok := false
-            if (!silent)
-                ShowOSD("Could not set Water value: " . err.Message, 3500)
-            WaterEl := ""
-            PropsElCache := Map()
-        }
-    }
-    if (OpacityEl) {
-        try {
-            OpacityEl.Value := String(LastOpacityValue)
-        } catch as err {
-            ok := false
-            if (!silent)
-                ShowOSD("Could not set Opacity value: " . err.Message, 3500)
-            OpacityEl := ""
-            PropsElCache := Map()
-        }
-    }
-    return ok
-}
 ; =====================================
 ; HELPERS & CALCULATIONS
 ; =====================================
@@ -8898,259 +6185,12 @@ GetDotPosFromValues(water, opacity, &dotX, &dotY)
     return false
 }
 
-ReadHexColorFast()
-{
-    global HexEl, PureColor
-    if (!HexEl)
-        return PureColor
-
-    val := ""
-    try val := HexEl.Value
-    catch {
-        try val := HexEl.Name
-        catch {
-            HexEl := ""
-            return PureColor
-        }
-    }
-
-    if (val && RegExMatch(val, "i)#?([0-9a-f]{6})\b", &m))
-        PureColor := m[1]
-
-    return PureColor
-}
-
-TryReadCurrentHex(&color)
-{
-    global HexEl, PureColor
-
-    color := ""
-    EnsureHexElement()
-    if (!HexEl)
-        return false
-
-    value := ""
-    try value := HexEl.Value
-    catch {
-        try value := HexEl.Name
-        catch {
-            HexEl := ""
-            return false
-        }
-    }
-
-    if (!value || !RegExMatch(value, "i)#?([0-9a-f]{6})\b", &match))
-        return false
-
-    color := StrUpper(match[1])
-    PureColor := color
-    return true
-}
-
-ReadOpacity()
-{
-    global OpacityEl, LastOpacityValue
-    opacity := LastOpacityValue
-    if (OpacityEl) {
-        try {
-            val := OpacityEl.Value
-            if IsNumber(val)
-                opacity := Integer(val)
-        } catch {
-            OpacityEl := ""
-        }
-    }
-    LastOpacityValue := Max(0, Min(100, opacity))
-    return LastOpacityValue
-}
-
-; Opacity of the brush currently selected, read on the brush itself (never the cached value):
-; sticky, plain brush, or the brush just after a click on Global.
-; The cached field is cleared at every click and, after a tool change, can belong to a hidden
-; panel: it must be on screen, otherwise it is looked up again (at most once per second, the
-; lookup is slow when the panels are docked).
-; Returns -1 when the opacity cannot be read: the banner is then not shown rather than
-; showing a stale value.
-ReadBrushOpacityFresh()
-{
-    global OpacityEl, LastOpacityValue
-    static lastLookup := 0
-
-    if (!IsUiaElementAlive(OpacityEl)) {
-        if (A_TickCount - lastLookup < 1000)
-            return -1
-        lastLookup := A_TickCount
-        if (!EnsurePropsElements() || !IsUiaElementAlive(OpacityEl))
-            return -1
-    }
-    try {
-        val := OpacityEl.Value
-        if IsNumber(val) {
-            LastOpacityValue := Max(0, Min(100, Integer(val)))
-            return LastOpacityValue
-        }
-    } catch {
-        OpacityEl := ""
-    }
-    return -1
-}
-
-ReadWater()
-{
-    global WaterEl, LastWaterValue
-
-    ; no Water field on this tool: 0 = not applicable (the cached value is left alone)
-    if (!WaterEl && CurrentToolHasNoWater())
-        return 0
-    water := LastWaterValue
-    if (WaterEl) {
-        try {
-            val := WaterEl.Value
-            if IsNumber(val)
-                water := Integer(val)
-        } catch {
-            WaterEl := ""
-        }
-    }
-    LastWaterValue := Max(0, Min(100, water))
-    return LastWaterValue
-}
-
-BlendColorWithWhite(hexColor, opacity)
-{
-    hexColor := NormalizeStickyHexColor(hexColor)
-    opacity := Max(0, Min(100, opacity))
-    factor := opacity / 100
-
-    r := Integer("0x" . SubStr(hexColor, 1, 2))
-    g := Integer("0x" . SubStr(hexColor, 3, 2))
-    b := Integer("0x" . SubStr(hexColor, 5, 2))
-
-    r := Round(r * factor + 255 * (1 - factor))
-    g := Round(g * factor + 255 * (1 - factor))
-    b := Round(b * factor + 255 * (1 - factor))
-
-    return Format("{:02X}{:02X}{:02X}", r, g, b)
-}
-
-EnsureHexElement()
-{
-    global HexEl, ColorHexId
-    if (HexEl) {
-        try {
-            _ := HexEl.Name
-            return
-        } catch {
-            HexEl := ""
-        }
-    }
-
-    try {
-        hwnd := GetNavWindowHwnd()
-        if (!hwnd)
-            return
-        root := UIA.ElementFromHandle(hwnd)
-        elHex := root.FindFirst({AutomationId: ColorHexId})
-        if (elHex)
-            HexEl := elHex
-    } catch {
-        HexEl := ""
-    }
-}
-
-GetNavWindowHwnd()
-{
-    global NavWinExe
-    hwnd := WinActive("ahk_group " . NavWinExe)
-    return hwnd ? hwnd : WinExist("ahk_group " . NavWinExe)
-}
-
 IsMouseOverStickyTile()
 {
     global StickyTileControls
 
     MouseGetPos(, , , &controlHwnd, 2)
     return StickyTileControls.Has(controlHwnd)
-}
-
-; =====================================
-; MINI WATER / OPACITY PAD
-; A square (same rendering and background options as the Big Sticky squares) that
-; replaces the reference panel: X = water, Y = opacity, tinted with the current brush
-; color. A command strip (add / edit / delete / spread) sits on its left.
-; =====================================
-IsMouseOverXYPad()
-{
-    global MiniPadVisible, MiniPadRect, MiniPadCmdRect, StickyDisplayMode
-
-    if (StickyDisplayMode = "Big" || !MiniPadVisible)
-        return false
-    MouseGetPos &x, &y
-    return PointInPadRect(x, y, MiniPadRect) || PointInPadRect(x, y, MiniPadCmdRect)
-        || IsPressOnMiniPadDot()
-}
-
-PointInPadRect(x, y, rect)
-{
-    return x >= rect.l && x < rect.r && y >= rect.t && y < rect.b
-}
-
-; Returns "zone" (position in pctX / pctY, 0-100), a command ("stickyAdd", "stickyEdit",
-; "stickyDelete", "stickySpread") or "outside". With clamp, a pointer outside the square
-; still gives "zone", the position being clamped to its edges (drag in progress).
-GetXYPositionFast(mX, mY, &pctX, &pctY, clamp := false)
-{
-    global MiniPadVisible, MiniPadRect, MiniPadCmdRect, MiniPadSize
-
-    pctX := 0, pctY := 0
-    if (!MiniPadVisible)
-        return "outside"
-    if (!clamp) {
-        onDot := IsPressOnMiniPadDot()
-        if (!onDot && PointInPadRect(mX, mY, MiniPadCmdRect))
-            return GetBigStickyCommandAction(mY - MiniPadCmdRect.t)
-        if (!PointInPadRect(mX, mY, MiniPadRect) && !onDot)
-            return "outside"
-    }
-    zone := MiniPadSize - 2
-    pctX := Max(0, Min(100, (mX - (MiniPadRect.l + 1) + 0.5) / zone * 100))
-    pctY := Max(0, Min(100, (mY - (MiniPadRect.t + 1) + 0.5) / zone * 100))
-    return "zone"
-}
-
-IsPressOnMiniPadDot()
-{
-    global MiniPadVisible, LastDotVisible, LastDotX, LastDotY, DotDiameter, DotOuterWidth
-
-    if (!MiniPadVisible || !LastDotVisible)
-        return false
-    MouseGetPos &mx, &my
-    half := (DotDiameter + 2 * DotOuterWidth) / 2
-    return Abs(mx - LastDotX) <= half && Abs(my - LastDotY) <= half
-}
-
-GetMiniPadColorAtPoint(x, &isDot := false)
-{
-    global MiniPadRect, MiniPadSize, MiniPadSourceKey
-
-    isDot := IsPressOnMiniPadDot()
-    if (isDot)
-        return GetStickyPaletteDotColor(MiniPadSourceKey)
-
-    pctX := Max(0, Min(100, (x - MiniPadRect.l) / MiniPadSize * 100))
-    GetMiniPadValues(&liveColor, &water, &opacity)
-    GetMiniPadRenderColors(liveColor, &leftColor, &rightColor, &influenceColor, &paletteLayout)
-    if (rightColor = "")
-        return NormalizeStickyHexColor(leftColor)
-    if (!paletteLayout)
-        return pctX < 50 ? NormalizeStickyHexColor(leftColor) : NormalizeStickyHexColor(rightColor)
-    if (influenceColor = "")
-        return pctX < 42.5 ? NormalizeStickyHexColor(leftColor) : NormalizeStickyHexColor(rightColor)
-    if (pctX < 42.5)
-        return NormalizeStickyHexColor(leftColor)
-    if (pctX < 85)
-        return NormalizeStickyHexColor(rightColor)
-    return NormalizeStickyHexColor(influenceColor)
 }
 
 ; x, y = top-left of the pad block (the command strip); the square starts one strip width to the right.
@@ -9239,6 +6279,7 @@ ShowMiniPad(x, y)
 
     MiniPadRect := {l: padX, t: padY, r: padX + MiniPadSize, b: padY + MiniPadSize}
     MiniPadVisible := true
+    RegisterMiniPadSurface()
     ShowMiniGlobalPad(globalPadX, padY)
     ShowMiniPadNames(globalPadX, padX, padY - nameH, nameH)
     ShowMiniPadTags(globalPadX, padX, padY)
@@ -9247,57 +6288,6 @@ ShowMiniPad(x, y)
         MoveDotToPad()
     }
     RaiseMiniPadDot()
-}
-
-; Drag guard for the water/opacity pad (same idea as the Big squares' one): while the dot
-; is being dragged, a nearly invisible window covers Rebelle so that the pen cannot draw on
-; the canvas until it is released. It is hidden on release, when the pad hides, and at the
-; start of any new press.
-ShowXYPadDragGuard()
-{
-    global XYPadDragGuard, XYPadDragGuardVisible, MiniPadSurface
-
-    appHwnd := GetMainNavWindowHwnd()
-    if (!appHwnd)
-        appHwnd := GetNavWindowHwnd()
-    if (!appHwnd)
-        return
-    WinGetPos(&x, &y, &width, &height, "ahk_id " . appHwnd)
-    if (width <= 0 || height <= 0)
-        return
-
-    if (!IsObject(XYPadDragGuard)) {
-        guard := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
-        guard.BackColor := "000000"
-        WinSetTransparent(1, guard.Hwnd)
-        XYPadDragGuard := guard
-    }
-    XYPadDragGuard.Show(Format("NoActivate x{} y{} w{} h{}", x, y, width, height))
-    XYPadDragGuardVisible := true
-    RaiseXYPadDragGuard()
-    if (IsObject(MiniPadSurface))
-        DllCall("SetCapture", "Ptr", MiniPadSurface.hwnd)
-}
-
-RaiseXYPadDragGuard()
-{
-    global XYPadDragGuard, XYPadDragGuardVisible
-
-    if (XYPadDragGuardVisible && IsObject(XYPadDragGuard))
-        DllCall("SetWindowPos", "Ptr", XYPadDragGuard.Hwnd, "Ptr", -1
-            , "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
-}
-
-HideXYPadDragGuard()
-{
-    global XYPadDragGuard, XYPadDragGuardVisible
-
-    if (!XYPadDragGuardVisible)
-        return
-    XYPadDragGuardVisible := false
-    DllCall("ReleaseCapture")
-    if (IsObject(XYPadDragGuard))
-        try XYPadDragGuard.Hide()
 }
 
 MiniGlobalPadGap()
@@ -9358,9 +6348,27 @@ ShowMiniPadTags(globalX, stickyX, y)
         ? String(MiniStickyOrdinals[MiniPadSourceKey]) : ""
     stickyActive := !GlobalTileSelected && ActiveStickyKey != "" && ActiveStickyKey = MiniPadSourceKey
     ShowMiniPadTag("sticky", stickyX + offX, y + offY, ordinal, stickyActive)
+    RegisterMiniPadTags()
 }
 
-; Click-through square window. It is repainted only when its text or its state changes.
+; The "G" and number squares are served by the Big gestures like the Big labels: click = select,
+; Shift + click on the selected one = edit.
+RegisterMiniPadTags()
+{
+    global MiniPadTags, BigStickyLabels, MiniPadSourceKey, StickyGlobalTileKey
+
+    for id, key in Map("global", StickyGlobalTileKey, "sticky", MiniPadSourceKey) {
+        if (!MiniPadTags.Has(id))
+            continue
+        hwnd := MiniPadTags[id].gui.Hwnd
+        if (key != "")
+            BigStickyLabels[hwnd] := key
+        else if (BigStickyLabels.Has(hwnd))
+            BigStickyLabels.Delete(hwnd)
+    }
+}
+
+; Square window (clickable like a Big label, see RegisterMiniPadTags). Repainted only when its text or state changes.
 ShowMiniPadTag(id, x, y, text, isActive)
 {
     global MiniPadTags
@@ -9377,7 +6385,7 @@ ShowMiniPadTag(id, x, y, text, isActive)
         tag := ""
     }
     if (!IsObject(tag)) {
-        g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x80020")
+        g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08080000")     ; layered, never activated, clickable
         g.MarginX := 0, g.MarginY := 0
         ctrl := g.Add("Text", Format("x0 y0 w{} h{} Center +0x200", w, h), text)
         g.Show(Format("Hide x0 y0 w{} h{}", w, h))
@@ -9493,8 +6501,6 @@ HideMiniPad()
 {
     global MiniPadSurface, MiniPadCmdGui, MiniPadVisible, BigStickyHoverAction
 
-    HideXYPadDragGuard()
-
     if (IsObject(MiniPadSurface))
         try MiniPadSurface.gui.Hide()
     ; Only when the Mini pad was really shown: this function is also called on every refresh
@@ -9527,17 +6533,13 @@ MoveDotToPad(force := false)
     if (MiniStickyPadEmpty())
         return
     color := StrUpper(NormalizeStickyHexColor(color))
-    appliedColor := BlendColorWithWhite(color, opacity)
-    if (color != MiniPadLastDotColor || appliedColor != MiniPadLastDotAppliedColor)
-        CreateDotGui(color, appliedColor, false)
-    if (!GetDotPosFromValues(water, opacity, &dotX, &dotY))
+    dot := GetMiniPadDot()
+    if (!IsObject(dot))
         return
-    LastDotX := dotX
-    LastDotY := dotY
-    LastDotVisible := true
+    ; same call as the Big dots: repainted and moved in place, never rebuilt
     try {
-        DotGui.Move(Integer(dotX - DotHalf()), Integer(dotY - DotHalf()))
-        DotGui.Show("NoActivate")
+        UpdateBigStickyDot(dot, {key: dot.key, color: color, dotColor: color, water: water, opacity: opacity})
+        SyncMiniDotCache(dot)
     }
 }
 

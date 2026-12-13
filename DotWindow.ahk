@@ -2,8 +2,6 @@
 ; DotWindow.ahk  -  the color dot (rounded shape, 1 px outline, drop shadow, pure-color band,
 ;                   applied-color zone) used by Big, Mini and the live dot
 ; Included by the main script (#Include). Do not run it on its own.
-; UpdateDot calls ReadHexColorFast / ReadOpacity / BlendColorWithWhite, which
-; stay in the main script (they read Rebelle).
 ; The dot is a per-pixel-alpha layered window drawn with GDI+ (PadRender.ahk provides the shape,
 ; the 1 px outline and the shadow helpers). Its shape and shadow room come from PastilleArrondis.svg
 ; (same conventions as CoinsArrondisA.svg: first path = outer edge of the dot, viewBox larger than
@@ -188,7 +186,7 @@ CreateDotGui(pColor, aColor, updateLiveState := true)
     global MiniPadLastDotColor, MiniPadLastDotAppliedColor
     static liveDots := []          ; every window this function built and still owns
 
-    ; Atomic: building a Gui lets other timers run (TrackXYGesture, SyncDotColor,
+    ; Atomic: building a Gui lets other timers run (TrackBigStickyGesture, SyncDotColor,
     ; MoveDotToPad all end up here). A second call used to see DotGui empty, build another
     ; window, and the first call then overwrote DotGui: the second dot was orphaned for good.
     wasCritical := A_IsCritical
@@ -229,33 +227,4 @@ DotGuiWindowExists()
     DotGui := ""
     LastDotSyncKey := ""
     return false
-}
-
-UpdateDot(x, y, opacityOverride := "", colorOverride := "")
-{
-    global DotGui, LastDotX, LastDotY, LastDotVisible
-    global PureColor, AppliedColor
-    global MiniPadLastDotColor, MiniPadLastDotAppliedColor
-
-    LastDotX := x
-    LastDotY := y
-    LastDotVisible := true
-
-    newPureColor := colorOverride != "" ? colorOverride : ReadHexColorFast()
-    opacity := IsNumber(opacityOverride) ? opacityOverride : ReadOpacity()
-    newAppliedColor := BlendColorWithWhite(newPureColor, opacity)
-
-    if (colorOverride != "") {
-        if (newPureColor != MiniPadLastDotColor
-            || newAppliedColor != MiniPadLastDotAppliedColor || !DotGuiWindowExists())
-            CreateDotGui(newPureColor, newAppliedColor, false)
-    } else if (newPureColor != PureColor || newAppliedColor != AppliedColor || !DotGuiWindowExists()) {
-        CreateDotGui(newPureColor, newAppliedColor)
-    }
-
-    if (!IsObject(DotGui))
-        return
-
-    DotGui.Move(Integer(x - DotHalf()), Integer(y - DotHalf()))
-    DotGui.Show("NoActivate")
 }
