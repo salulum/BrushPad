@@ -100,20 +100,29 @@ UiStripH()
     return UiPadSize() + 2
 }
 
-; Bottom edge of the Add / Edit / Delete zones (Spread takes the rest): 31, 62, 91 of 102.
+; Bottom edge of the Add / Edit / Delete zones (Spread takes the rest): 33, 63, 91 of 102.
 UiStripZoneEnd(index, height := 0)
 {
-    static baseEnds := [31, 62, 91]
+    static baseEnds := [33, 63, 91]
 
     if (!height)
         height := UiStripH()
     return Round(height * baseEnds[index] / 102)
 }
 
+; Left edge of the Sticky half of the top zone (+): left of it = add a Global, right of it = add a Sticky
+; (16.5 of the 34 px of the strip at 100 %, scaled like the zones).
+UiStripSplitX(width := 0)
+{
+    if (!width)
+        width := UiStripW()
+    return Round(width * 16.5 / 34)
+}
+
 ; Vertical center of each command zone, used to anchor its tooltip: 15, 46, 76, 96 of 102.
 UiStripCenterY(action)
 {
-    static baseCenters := Map("stickyAdd", 15, "stickyEdit", 46, "stickyDelete", 76, "stickySpread", 96)
+    static baseCenters := Map("globalAdd", 15, "stickyAdd", 15, "stickyEdit", 46, "stickyDelete", 76, "stickySpread", 96)
 
     return Round(UiStripH() * baseCenters[action] / 102)
 }
