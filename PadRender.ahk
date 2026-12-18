@@ -32,8 +32,8 @@ global DropLevelSvgPaths := Map()
 
 ; ---- Pad shape, outline and shadow (see "Pad shape" below) ------------------------------------
 global PadShapeSvgFile := A_ScriptDir . "\img\CoinsArrondisA.svg"
-global PadContourColor := "5F5F5F"      ; the 1 px outline of a pad (opaque)
-global PadShadowAlpha := 0.15         ; opacity of the shadow at the edge of the pad (0 to 1)
+global PadContourColor := "acacac"      ; the 1 px outline of a pad (opaque)
+global PadShadowAlpha := 0.13         ; opacity of the shadow at the edge of the pad (0 to 1)
 global PadShadowPower := 2.0            ; fall-off: 1 = linear, 2 = softer, 3 = shorter
 global PadShapePixelOffset := 4         ; GDI+ pixel offset mode of the outline and shadow (4 = half pixel; try 3 if the outline looks blurred)
 global PadDrawHighlight := true         ; false = do not draw the white highlight path of DropLevel.svg
@@ -1068,6 +1068,23 @@ PushXYPadSurface(surface, tint, bg, newTint := "", influenceTint := "", paletteL
 global CmdStripSvgFile := A_ScriptDir . "\img\cmd-sticky-mini.svg"
 global CmdStripAltSvgFile := A_ScriptDir . "\img\cmd-sticky-mini-alt.svg"
 global CmdStripSvgCache := Map()                  ; parsed files, by path
+global CmdStripMargins := Map()                   ; strip window hwnd -> pixels of shadow around the strip
+global CmdStripShadowCache := Map()               ; shadow layer (Buffer), by strip size and margin
+
+; Pixels of shadow on each side of the command strip: the same as the pads.
+CmdStripShadowMargin()
+{
+    return PadShadowMargin(UiPadSize())
+}
+
+; Shadow margin of a strip window (0 for the PNG fallback). The window is larger than the strip by
+; this margin on every side: callers that read its position add it to get the strip's own corner.
+CmdStripMargin(hwnd)
+{
+    global CmdStripMargins
+
+    return CmdStripMargins.Has(hwnd) ? CmdStripMargins[hwnd] : 0
+}
 
 ; Reads and parses the SVG once. Throws an Error with a readable message when the file is
 ; not usable (the caller then keeps the PNG strip).
@@ -1200,17 +1217,21 @@ ParseSvgPathOps(d)
 ; from them. surface.altError holds the reason when the alternative file had to be ignored.
 CreateCmdStripSurface(x, y, w, h)
 {
-    global CmdStripAltSvgFile
+    global CmdStripAltSvgFile, CmdStripMargins
 
     baseData := GetCmdStripSvgData()                  ; fail early, before any window exists
+    ; x, y, w, h describe the STRIP. Its window is larger by `margin` pixels on every side (room for the
+    ; drop shadow, like the pads); surface.x / surface.y / surface.w / surface.h stay those of the strip.
+    margin := CmdStripShadowMargin()
+    winW := w + 2 * margin, winH := h + 2 * margin
     g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x00080000 +E0x08000000")
     g.MarginX := 0, g.MarginY := 0
-    g.Show(Format("Hide x{} y{} w{} h{}", x, y, w, h))
+    g.Show(Format("Hide x{} y{} w{} h{}", x - margin, y - margin, winW, winH))
     bmi := Buffer(40, 0)
-    NumPut("UInt", 40, bmi, 0), NumPut("Int", w, bmi, 4)
-    NumPut("Int", -h, bmi, 8), NumPut("UShort", 1, bmi, 12)
+    NumPut("UInt", 40, bmi, 0), NumPut("Int", winW, bmi, 4)
+    NumPut("Int", -winH, bmi, 8), NumPut("UShort", 1, bmi, 12)
     NumPut("UShort", 32, bmi, 14), NumPut("UInt", 0, bmi, 16)
-    NumPut("UInt", w * h * 4, bmi, 20)
+    NumPut("UInt", winW * winH * 4, bmi, 20)
     screenDC := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
     bits := 0
     try {
@@ -1225,17 +1246,20 @@ CreateCmdStripSurface(x, y, w, h)
     oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
     surface := {key: "__cmd_strip__", gui: g, hwnd: g.Hwnd, dc: dc, bitmap: bitmap
         , oldBitmap: oldBitmap, bits: bits, x: x, y: y, w: w, h: h
+        , margin: margin, winW: winW, winH: winH
         , normal: "", alt: "", altKey: "", altError: ""}
+    CmdStripMargins[g.Hwnd] := margin
     try {
-        surface.normal := Buffer(w * h * 4, 0)
-        RenderCmdStripBits(surface.normal.Ptr, w, h, baseData)
+        shadow := (margin >= 1) ? GetCmdStripShadowBuffer(w, h, margin, baseData) : ""
+        surface.normal := Buffer(winW * winH * 4, 0)
+        RenderCmdStripBits(surface.normal.Ptr, w, h, baseData, margin, shadow)
         if FileExist(CmdStripAltSvgFile) {
             try {
                 altData := GetCmdStripSvgData(CmdStripAltSvgFile)
                 if (altData.w != baseData.w || altData.h != baseData.h)
                     throw Error("its viewBox is not the same as the normal strip")
-                alt := Buffer(w * h * 4, 0)
-                RenderCmdStripBits(alt.Ptr, w, h, altData)
+                alt := Buffer(winW * winH * 4, 0)
+                RenderCmdStripBits(alt.Ptr, w, h, altData, margin, shadow)
                 surface.alt := alt
             } catch as err {
                 surface.alt := ""
@@ -1264,41 +1288,52 @@ ComposeCmdStripSurface(surface, altZones)
         return false
 
     h := surface.h
-    stride := surface.w * 4
+    m := surface.margin
+    stride := surface.winW * 4
     ends := [0, UiStripZoneEnd(1, h), UiStripZoneEnd(2, h), UiStripZoneEnd(3, h), h]
     Loop 4 {
         y0 := ends[A_Index]
         y1 := ends[A_Index + 1]
         if (y1 <= y0)
             continue
+        ; Window rows = strip rows + margin; the first zone also takes the top margin, the last the bottom one.
+        r0 := (A_Index = 1) ? 0 : y0 + m
+        r1 := (A_Index = 4) ? h + 2 * m : y1 + m
         source := (SubStr(key, A_Index, 1) = "1") ? surface.alt : surface.normal
-        DllCall("kernel32\RtlMoveMemory", "Ptr", surface.bits + y0 * stride
-            , "Ptr", source.Ptr + y0 * stride, "UPtr", (y1 - y0) * stride)
+        DllCall("kernel32\RtlMoveMemory", "Ptr", surface.bits + r0 * stride
+            , "Ptr", source.Ptr + r0 * stride, "UPtr", (r1 - r0) * stride)
     }
     surface.altKey := key
     return true
 }
 
-; Renders one parsed strip SVG into a w x h block of 32-bit premultiplied-alpha pixels.
-RenderCmdStripBits(bits, w, h, data)
+; Renders one parsed strip SVG into a (w + 2 * margin) x (h + 2 * margin) block of 32-bit premultiplied-alpha
+; pixels: the shadow layer (if any) first, then the strip at (margin, margin).
+RenderCmdStripBits(bits, w, h, data, margin := 0, shadow := "")
 {
     EnsurePadGdipStarted()
+    winW := w + 2 * margin, winH := h + 2 * margin
     bitmap := 0, graphics := 0, brush := 0
-    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h
-        , "Int", w * 4, "Int", 0x000E200B, "Ptr", bits, "Ptr*", &bitmap, "UInt")
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", winW, "Int", winH
+        , "Int", winW * 4, "Int", 0x000E200B, "Ptr", bits, "Ptr*", &bitmap, "UInt")
         , "wrap the command strip bitmap")
     try {
         EnsurePadGdipStatus(DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bitmap
             , "Ptr*", &graphics, "UInt"), "create the command strip graphics context")
-        EnsurePadGdipStatus(DllCall("gdiplus\GdipGraphicsClear", "Ptr", graphics, "UInt", 0)
-            , "clear the command strip")
+        if (IsObject(shadow))
+            DllCall("kernel32\RtlMoveMemory", "Ptr", bits, "Ptr", shadow.Ptr, "UPtr", winW * winH * 4)
+        else
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipGraphicsClear", "Ptr", graphics, "UInt", 0)
+                , "clear the command strip")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipSetCompositingMode", "Ptr", graphics
             , "Int", 0, "UInt"), "set the command strip alpha composition")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", graphics
             , "Int", 4, "UInt"), "enable antialiasing for the command strip")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics
             , "Int", 4, "UInt"), "set the command strip pixel alignment")
-        ; viewBox units -> pixels
+        ; viewBox units -> pixels (the strip sits at (margin, margin) in its window)
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipTranslateWorldTransform", "Ptr", graphics
+            , "Float", margin, "Float", margin, "Int", 0, "UInt"), "offset the command strip")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", graphics
             , "Float", w / data.w, "Float", h / data.h, "Int", 0, "UInt")
             , "scale the command strip")
@@ -1355,6 +1390,106 @@ FillCmdStripPath(graphics, brush, ops)
     }
 }
 
+; The outline of the strip (its first path, "bg") as a GDI+ path in window pixels: x' = tx + x * sx.
+CreateCmdStripOutline(ops, tx, ty, sx, sy)
+{
+    path := 0
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path, "UInt")
+        , "create the command strip outline")
+    for op in ops {
+        kind := op[1]
+        if (kind = "M") {
+            DllCall("gdiplus\GdipStartPathFigure", "Ptr", path)
+        } else if (kind = "L") {
+            DllCall("gdiplus\GdipAddPathLine", "Ptr", path
+                , "Float", tx + op[2] * sx, "Float", ty + op[3] * sy
+                , "Float", tx + op[4] * sx, "Float", ty + op[5] * sy)
+        } else if (kind = "C") {
+            DllCall("gdiplus\GdipAddPathBezier", "Ptr", path
+                , "Float", tx + op[2] * sx, "Float", ty + op[3] * sy
+                , "Float", tx + op[4] * sx, "Float", ty + op[5] * sy
+                , "Float", tx + op[6] * sx, "Float", ty + op[7] * sy
+                , "Float", tx + op[8] * sx, "Float", ty + op[9] * sy)
+        } else {
+            DllCall("gdiplus\GdipClosePathFigure", "Ptr", path)
+        }
+    }
+    return path
+}
+
+; The shadow layer of the command strip: a (w + 2 * margin) x (h + 2 * margin) block of premultiplied
+; pixels, built once per size and kept (the render then only copies it). Same profile as the pads.
+GetCmdStripShadowBuffer(w, h, margin, data)
+{
+    global CmdStripShadowCache
+
+    key := w . "|" . h . "|" . margin
+    if CmdStripShadowCache.Has(key)
+        return CmdStripShadowCache[key]
+    buf := BuildCmdStripShadow(w, h, margin, data)
+    CmdStripShadowCache[key] := buf
+    return buf
+}
+
+; Stacked strokes of the strip outline, from the widest to the narrowest (same recipe as BuildPadShadow).
+; The strip is opaque: nothing is cut out under it.
+BuildCmdStripShadow(w, h, margin, data)
+{
+    global PadShadowAlpha, PadShadowPower
+
+    winW := w + 2 * margin, winH := h + 2 * margin
+    buf := Buffer(winW * winH * 4, 0)
+    if (margin < 1 || !data.elements.Length || data.elements[1].kind != "path")
+        return buf
+
+    EnsurePadGdipStarted()
+    outline := CreateCmdStripOutline(data.elements[1].ops, margin, margin, w / data.w, h / data.h)
+    bitmap := 0, graphics := 0, pen := 0
+    try {
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", winW, "Int", winH
+            , "Int", winW * 4, "Int", 0x000E200B, "Ptr", buf.Ptr, "Ptr*", &bitmap, "UInt")
+            , "wrap the command strip shadow bitmap")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bitmap
+            , "Ptr*", &graphics, "UInt"), "create a command strip shadow graphics context")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetCompositingMode", "Ptr", graphics
+            , "Int", 0, "UInt"), "set command strip shadow composition")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", graphics
+            , "Int", 4, "UInt"), "enable antialiasing for the command strip shadow")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics
+            , "Int", 4, "UInt"), "set command strip shadow pixel alignment")
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePen1", "UInt", 0xFF000000, "Float", 1
+            , "Int", 0, "Ptr*", &pen, "UInt"), "create the command strip shadow pen")
+        DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2, "UInt")
+
+        layers := Min(40, margin * 4)
+        targets := []
+        Loop layers
+            targets.Push(PadShadowAlpha * (1 - (A_Index - 0.5) / layers) ** PadShadowPower)
+        outerTarget := 0
+        Loop layers {
+            band := layers - A_Index + 1                  ; layers, layers - 1, ... 1
+            target := targets[band]
+            strokeAlpha := Round(Max(0, 1 - (1 - target) / (1 - outerTarget)) * 255)
+            outerTarget := target
+            if (strokeAlpha < 1)
+                continue
+            DllCall("gdiplus\GdipSetPenColor", "Ptr", pen, "UInt", strokeAlpha << 24, "UInt")
+            DllCall("gdiplus\GdipSetPenWidth", "Ptr", pen, "Float", 2 * band * margin / layers, "UInt")
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipDrawPath", "Ptr", graphics, "Ptr", pen
+                , "Ptr", outline, "UInt"), "draw the command strip shadow")
+        }
+    } finally {
+        if (pen)
+            DllCall("gdiplus\GdipDeletePen", "Ptr", pen, "UInt")
+        if (graphics)
+            DllCall("gdiplus\GdipDeleteGraphics", "Ptr", graphics, "UInt")
+        if (bitmap)
+            DllCall("gdiplus\GdipDisposeImage", "Ptr", bitmap, "UInt")
+        DllCall("gdiplus\GdipDeletePath", "Ptr", outline, "UInt")
+    }
+    return buf
+}
+
 ; Shows the rendered strip at surface.x / surface.y (also used to move it).
 PushCmdStripSurface(surface)
 {
@@ -1362,8 +1497,8 @@ PushCmdStripSurface(surface)
     NumPut("UChar", 0, blend, 0), NumPut("UChar", 0, blend, 1)
     NumPut("UChar", 255, blend, 2), NumPut("UChar", 1, blend, 3)
     dst := Buffer(8, 0), src := Buffer(8, 0), dim := Buffer(8, 0)
-    NumPut("Int", surface.x, dst, 0), NumPut("Int", surface.y, dst, 4)
-    NumPut("Int", surface.w, dim, 0), NumPut("Int", surface.h, dim, 4)
+    NumPut("Int", surface.x - surface.margin, dst, 0), NumPut("Int", surface.y - surface.margin, dst, 4)
+    NumPut("Int", surface.winW, dim, 0), NumPut("Int", surface.winH, dim, 4)
     return DllCall("user32\UpdateLayeredWindow", "Ptr", surface.hwnd, "Ptr", 0
         , "Ptr", dst, "Ptr", dim, "Ptr", surface.dc, "Ptr", src, "UInt", 0
         , "Ptr", blend, "UInt", 2, "Int")

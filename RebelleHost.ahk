@@ -16,7 +16,7 @@
 ;   Sticky model lookup (the only call into the Sticky data): FindStickyIdentityByFavoriteName.
 ;   Globals of the main script read here (to be turned into parameters later):
 ;     FavoritesTargetGroup, CachedBrushInfo, CachedBrushPanelHwnd, LastToolId, LastFavoriteGroupList,
-;     GlobalWater, GlobalOpacity, PureColor, NavWinExe, SyncAwaitingGesture, SyncIdleSafetyMs.
+;     StickyGlobalTileKey, PureColor, NavWinExe, SyncAwaitingGesture, SyncIdleSafetyMs.
 ; =====================================================================
 
 ; ---- Rebelle UI identifiers and cached UIA elements -----------------------------------------
@@ -1045,6 +1045,24 @@ IsPointInPaintModesPanel(x, y)
     return false
 }
 
+; True when the point is on Rebelle's canvas (MainWindow.GLWidget, see treeCanvas.txt). The element under
+; the point is read, so a floating panel over the canvas (e.g. the Color panel) is not the canvas.
+IsPointOnRebelleCanvas(x, y)
+{
+    try {
+        element := UIA.ElementFromPoint(x, y)
+        Loop 3 {                         ; the GLWidget itself, or one of its few children
+            if (!element)
+                break
+            if (element.AutomationId = "MainWindow.GLWidget")
+                return true
+            element := element.Parent
+        }
+    } catch {
+    }
+    return false
+}
+
 GetColorDragTarget()
 {
     global ColorPanelId, MixingPaletteCanvasId
@@ -1413,7 +1431,7 @@ SetPropsElementsForCategory(category)
 
 ApplyGlobalColor(color)
 {
-    global HexEl, PureColor, GlobalWater, GlobalOpacity
+    global HexEl, PureColor, StickyGlobalTileKey
 
     if (!RegExMatch(color, "i)^[0-9a-f]{6}$")) {
         ShowOSD("Global color is unavailable.", 2500)
@@ -1431,13 +1449,15 @@ ApplyGlobalColor(color)
         ShowOSD("Global color not applied: " . err.Message, 3500)
         return false
     }
+    NoteRebelleColorWritten(color)      ; written by BrushPad: not a change made by the user
     if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
         ShowOSD("Global color update could not be confirmed.", 3000)
         return false
     }
     PureColor := color
     EnsurePropsElements()
-    WriteBrushValues(GlobalWater, GlobalOpacity, false)
+    values := GetPadValues(StickyGlobalTileKey)         ; water / opacity of the Global in use
+    WriteBrushValues(values.water, values.opacity, false)
     return true
 }
 
@@ -1524,6 +1544,7 @@ ApplyStickyColor(brush, color)
     if (currentValue && RegExMatch(currentValue, "i)#?([0-9a-f]{6})\b", &match)
         && StrUpper(match[1]) = color) {
         PureColor := color
+        NoteRebelleColorWritten(color)
         return true
     }
 
@@ -1533,6 +1554,7 @@ ApplyStickyColor(brush, color)
         ShowOSD("Sticky color not applied to " . brush.name . ".`n" . err.Message, 3500)
         return false
     }
+    NoteRebelleColorWritten(color)      ; written by BrushPad: not a change made by the user
 
     actualColor := ""
     if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
@@ -1560,6 +1582,7 @@ ApplyReturnGlobalColor(brush, color)
         ShowOSD("Global HEX not restored after " . brush.name . ".`n" . err.Message, 3500)
         return false
     }
+    NoteRebelleColorWritten(color)      ; written by BrushPad: not a change made by the user
 
     actualColor := ""
     if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
@@ -1580,8 +1603,8 @@ WriteBrushValues(water, opacity, refresh := true, silent := false)
 
     ; water 0 = not applicable (brush without Water field): never written, never cached
     if (water > 0)
-        LastWaterValue := Max(0, Min(100, Integer(water)))
-    LastOpacityValue := Max(0, Min(100, Integer(opacity)))
+        LastWaterValue := PadRebellePercent(water)          ; rules: PadRebellePercent (1-100)
+    LastOpacityValue := PadRebellePercent(opacity)
     if (refresh)
         EnsurePropsElements()
 

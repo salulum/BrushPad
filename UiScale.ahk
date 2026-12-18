@@ -100,10 +100,16 @@ UiStripH()
     return UiPadSize() + 2
 }
 
-; Bottom edge of the Add / Edit / Delete zones (Spread takes the rest): 33, 63, 91 of 102.
+; Gap between the command strip and the Global pad: same as the gap between two pads.
+UiStripGap()
+{
+    return UiBigGap()
+}
+
+; Bottom edge of the Add / Edit / Delete zones (Spread takes the rest): 33, 66, 91 of 102.
 UiStripZoneEnd(index, height := 0)
 {
-    static baseEnds := [33, 63, 91]
+    static baseEnds := [33, 66, 91]
 
     if (!height)
         height := UiStripH()
@@ -116,7 +122,7 @@ UiStripSplitX(width := 0)
 {
     if (!width)
         width := UiStripW()
-    return Round(width * 16.5 / 34)
+    return Round(width * 17 / 34)
 }
 
 ; Vertical center of each command zone, used to anchor its tooltip: 15, 46, 76, 96 of 102.
@@ -138,15 +144,21 @@ UiBigLabelH()
     return UiS(18)
 }
 
+; Height of the live zone under a pad (same shape and size as a name label: Label-hz.svg at 100 x 20).
+UiLiveZoneH()
+{
+    return UiS(20)
+}
+
 UiBigNameH()
 {
-    return UiS(18)
+    return UiS(20)      ; Label-hz.svg at 100 x 20
 }
 
 ; Smallest footprint kept on screen: strip + category bar + Global square, and Global square + its label.
 UiBigBlockW()
 {
-    return UiStripW() + UiBigLabelH() + UiPadSize()
+    return UiStripW() + UiStripGap() + UiBigLabelH() + UiPadSize()
 }
 
 UiBigBlockH()

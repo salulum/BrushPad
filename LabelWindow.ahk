@@ -1,17 +1,25 @@
 ; =====================================================================
-; LabelWindow.ahk  -  the labels (brush names, categories): a capsule with a 1 px outline and the
-;                     text, one per-pixel-alpha window per label. No shadow.
-; Shapes: Etiquettes-brush.svg (horizontal capsule) and Etiquettes-Catego-Test.svg (vertical
+; LabelWindow.ahk  -  the labels (brush names, categories) and the badges (number / G of a pad):
+;                     a shape with a 1 px outline and the text, one per-pixel-alpha window each. No shadow.
+; Shapes: Label-hz.svg (horizontal, rounded corners) and Etiquettes-Catego-Test.svg (vertical
 ; capsule). A label is stretched to the wanted size by PadRender.ahk (CreateCapsulePath).
 ; The text is drawn here with GDI+ (gray-scale antialiasing: ClearType does not work on a
 ; per-pixel-alpha window), so the label is a single window: its hwnd is what the mouse handlers see.
 ; =====================================================================
 
-global LabelShapeSvgFile := A_ScriptDir . "\img\Etiquettes-brush.svg"             ; horizontal capsule
+global LabelShapeSvgFile := A_ScriptDir . "\img\Label-hz.svg"                      ; horizontal label (rounded corners)
+global LabelTextInset := 5              ; px at 100 %, from the left (and right) edge to a name
 global LabelCategoryShapeSvgFile := A_ScriptDir . "\img\Etiquettes-Catego-Test.svg"  ; vertical capsule
-global LabelFillColor := "E1E1E1"
+global LabelFillColor := "D9D9D9"
 global LabelTextColor := "101010"
 global LabelContourColor := "D9D9D9"
+global BadgeShapeSvgFile := A_ScriptDir . "\img\Badge.svg"   ; number / G badge of a pad (rounded rectangle)
+global BadgeWidth := 28                 ; px at 100 % (Badge.svg stretched in width, like the name labels)
+global BadgeHeight := 18                ; px at 100 %
+global BadgeTextWidth := 28             ; px at 100 %: the text is centered in this left part of the badge
+global BadgeColorNormal := {bg: "E8E8E8", fg: "303030"}     ; not selected
+global BadgeColorSelected := {bg: "303030", fg: "FFFFFF"}   ; active Sticky, selected Global
+global BadgeColorLast := {bg: "7D7D7D", fg: "FFFFFF"}       ; last Global, not selected
 global LabelPaintState := Map()         ; hwnd -> what the window shows (to skip a useless redraw)
 global LabelPosState := Map()           ; hwnd -> last position given (to skip a useless move)
 
@@ -97,18 +105,57 @@ MeasureStickyCategoryLabelWidth(text)
 ; Draws the label (only if something changed) and puts it at x, y on the screen.
 ;   vertical  : vertical capsule; the text (an initial) sits in its top square.
 ;   bold      : bold text (categories).
-ShowLabelWindow(g, x, y, w, h, text := "", vertical := false, bold := false)
+;   fillColor : "RRGGBB" fill ("" = LabelFillColor), e.g. the live zone of a pad.
+ShowLabelWindow(g, x, y, w, h, text := "", vertical := false, bold := false, fillColor := "")
 {
-    global LabelPaintState, LabelPosState
+    global LabelPaintState
 
     hwnd := g.Hwnd
-    state := w . "|" . h . "|" . text . "|" . (vertical ? 1 : 0) . "|" . (bold ? 1 : 0)
+    state := w . "|" . h . "|" . text . "|" . (vertical ? 1 : 0) . "|" . (bold ? 1 : 0) . "|" . fillColor
     if (!LabelPaintState.Has(hwnd) || LabelPaintState[hwnd] != state) {
-        PaintLabelWindow(hwnd, w, h, text, vertical, bold)
+        PaintLabelWindow(hwnd, w, h, text, vertical, bold, fillColor)
         LabelPaintState[hwnd] := state
     }
-    ; A window that is already in place is left alone: moving or showing it again every refresh would
-    ; change the stacking order of the windows and make them flicker.
+    PlaceLabelWindow(g, x, y)
+}
+
+; Badge look: 0 = not selected, 1 = selected (active Sticky, selected Global), 2 = last Global not selected.
+GetBadgeColors(state)
+{
+    global BadgeColorNormal, BadgeColorSelected, BadgeColorLast
+
+    if (state = 1)
+        return BadgeColorSelected
+    if (state = 2)
+        return BadgeColorLast
+    return BadgeColorNormal
+}
+
+; Number / G badge of a pad (Big and Mini): Badge.svg, its colors by state (GetBadgeColors), bold text
+; centered in its left part. Drawn only if something changed; x, y = top-left corner on the screen.
+ShowBadgeWindow(g, x, y, text, state)
+{
+    global LabelPaintState, BadgeWidth, BadgeHeight, BadgeTextWidth
+
+    hwnd := g.Hwnd
+    w := UiS(BadgeWidth), h := UiS(BadgeHeight)
+    paint := "badge|" . w . "|" . h . "|" . text . "|" . state
+    if (!LabelPaintState.Has(hwnd) || LabelPaintState[hwnd] != paint) {
+        colors := GetBadgeColors(state)
+        PaintLabelWindow(hwnd, w, h, text, false, true, colors.bg
+            , {fg: colors.fg, textW: Min(w, UiS(BadgeTextWidth))})
+        LabelPaintState[hwnd] := paint
+    }
+    PlaceLabelWindow(g, x, y)
+}
+
+; Moves a label window to x, y and shows it. A window that is already in place is left alone: moving
+; or showing it again every refresh would change the stacking order of the windows and make them flicker.
+PlaceLabelWindow(g, x, y)
+{
+    global LabelPosState
+
+    hwnd := g.Hwnd
     place := x . "," . y
     if (!LabelPosState.Has(hwnd) || LabelPosState[hwnd] != place) {
         g.Move(x, y)
@@ -120,14 +167,19 @@ ShowLabelWindow(g, x, y, w, h, text := "", vertical := false, bold := false)
 
 ; Draws a label into its window. Nothing is kept: the system holds the picture of a layered window,
 ; so the bitmap is released as soon as UpdateLayeredWindow returns.
-PaintLabelWindow(hwnd, w, h, text, vertical, bold)
+; badge: "" for a label, or {fg, textW} for a badge (Badge.svg, outline = fill, text color fg,
+; text centered in the left textW pixels).
+PaintLabelWindow(hwnd, w, h, text, vertical, bold, fillColor := "", badge := "")
 {
-    global LabelShapeSvgFile, LabelCategoryShapeSvgFile
-    global LabelFillColor, LabelTextColor, LabelContourColor, PadShapePixelOffset
+    global LabelShapeSvgFile, LabelCategoryShapeSvgFile, BadgeShapeSvgFile
+    global LabelFillColor, LabelTextColor, LabelContourColor, PadShapePixelOffset, LabelTextInset
 
     EnsurePadGdipStarted()
     w := Max(w, 4), h := Max(h, 4)
-    data := GetPadShapeData(vertical ? LabelCategoryShapeSvgFile : LabelShapeSvgFile)
+    isBadge := IsObject(badge)
+    data := GetPadShapeData(isBadge ? BadgeShapeSvgFile : vertical ? LabelCategoryShapeSvgFile : LabelShapeSvgFile)
+    contourColor := isBadge ? fillColor : LabelContourColor
+    textColor := isBadge ? badge.fg : LabelTextColor
 
     bmi := Buffer(40, 0)
     NumPut("UInt", 40, bmi, 0), NumPut("Int", w, bmi, 4)
@@ -167,11 +219,12 @@ PaintLabelWindow(hwnd, w, h, text, vertical, bold)
         ; Fill and 1 px outline on the same path: the shape inset by half a pixel, so the outline
         ; covers exactly the outermost pixel of the label.
         axis := CreateCapsulePath(data, 0.5, 0.5, w - 1, h - 1, vertical)
-        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", PadColorWithAlpha(LabelFillColor, 255)
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill"
+            , "UInt", PadColorWithAlpha(fillColor != "" ? fillColor : LabelFillColor, 255)
             , "Ptr*", &brush, "UInt"), "create the label fill")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipFillPath", "Ptr", graphics, "Ptr", brush
             , "Ptr", axis, "UInt"), "fill the label")
-        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePen1", "UInt", PadColorWithAlpha(LabelContourColor, 255)
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipCreatePen1", "UInt", PadColorWithAlpha(contourColor, 255)
             , "Float", 1, "Int", 0, "Ptr*", &pen, "UInt"), "create the label outline pen")
         DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2, "UInt")
         EnsurePadGdipStatus(DllCall("gdiplus\GdipDrawPath", "Ptr", graphics, "Ptr", pen
@@ -189,20 +242,27 @@ PaintLabelWindow(hwnd, w, h, text, vertical, bold)
                 , "Int", bold ? 1 : 0, "Int", 2, "Ptr*", &font, "UInt"), "create the label font")
             EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateStringFormat", "Int", 0, "Int", 0
                 , "Ptr*", &textFormat, "UInt"), "create the label text format")
-            DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", textFormat, "Int", 1, "UInt")       ; centered
+            ; names (not bold): left, at LabelTextInset; categories: centered
+            nameText := !vertical && !bold
+            DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", textFormat, "Int", nameText ? 0 : 1, "UInt")
             DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", textFormat, "Int", 1, "UInt")   ; middle
             DllCall("gdiplus\GdipSetStringFormatTrimming", "Ptr", textFormat, "Int", 3, "UInt")    ; "..."
             DllCall("gdiplus\GdipSetStringFormatFlags", "Ptr", textFormat, "Int", 0x1000, "UInt")  ; one line
-            EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", PadColorWithAlpha(LabelTextColor, 255)
+            EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", PadColorWithAlpha(textColor, 255)
                 , "Ptr*", &textBrush, "UInt"), "create the label text brush")
 
             rect := Buffer(16, 0)
-            if (vertical) {
+            if (isBadge) {
+                ; centered in the left part: the text keeps its place when the badge is wider
+                NumPut("Float", 0, rect, 0), NumPut("Float", 0, rect, 4)
+                NumPut("Float", badge.textW, rect, 8), NumPut("Float", h, rect, 12)
+            } else if (vertical) {
                 ; the initial sits in the top square of the bar (the round end)
                 NumPut("Float", 0, rect, 0), NumPut("Float", 0, rect, 4)
                 NumPut("Float", w, rect, 8), NumPut("Float", w, rect, 12)
             } else {
-                inset := Round(h * 0.45)     ; the rounded ends take about half the height on each side
+                inset := nameText ? UiS(LabelTextInset)
+                    : Round(h * 0.45)        ; the rounded ends take about half the height on each side
                 NumPut("Float", inset, rect, 0), NumPut("Float", 0, rect, 4)
                 NumPut("Float", Max(1, w - 2 * inset), rect, 8), NumPut("Float", h, rect, 12)
             }
@@ -257,7 +317,7 @@ global CategoryLogoTopPercent := 5      ; where the logo starts, in % of its cel
 global CategoryLogoTopPercentMini := 0  ; Mini Sticky logos have their own adjustable vertical offset
 global CategoryLogoWidthMini := 18      ; fixed Mini logo box width, px at 100 % UI scale
 global CategoryLogoGapMini := 5         ; gap from the Mini logo box to the brush-name label, px at 100 % scale
-global CategoryLogoShadowAlpha := 0.15  ; opacity of the shadow at the edge of the logo (0 to 1)
+global CategoryLogoShadowAlpha := 0.10  ; opacity of the shadow at the edge of the logo (0 to 1)
 global CategoryLogoShadowPower := 2.0   ; fall-off: 1 = linear, 2 = softer
 global CategoryLogoFiles := Map()       ; category -> logo file ("" if there is none); read once
 
