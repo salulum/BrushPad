@@ -45,6 +45,10 @@ global PropsElCache := Map()
 global CategorySwitched := false
 global BrushListPanelCache := Map()      ; panel AutomationId -> UIA element (periodic brush read only)
 global BrushListPanelMissTick := Map()   ; panel AutomationId -> tick when it was found absent
+global BrushFramesContainer := ""        ; parent of the brush category frames (see GetBrushFramesContainer)
+global BrushFramesContainerMissTick := 0 ; when it was last searched and not found
+global PropsPanelCache := ""             ; Properties container (PropsPanelId), see GetPropsPanel
+global PropsPanelCacheHwnd := 0          ; the window it was found in
 
 ; =====================================================================
 ; Favorites panel: groups, tabs, brush items, delete
@@ -67,10 +71,24 @@ EnsureBrushInFavorites(info)
 
     ; Reach Favorites
     categoryId := GetBrushCategoryPanelId("FAVORITE")
-    panel := FindBrushCategoryPanel(categoryId)
-    if (!panel || !IsUiaElementAlive(panel)) {
-        if (!TrySwitchCategoryByShortcut("FAVORITE", categoryId, &panel))
-            throw Error("Favorites category not reachable")
+    ; The brush read just before (non-periodic, every window) saw Favorites hidden: skip the
+    ; search that would fail and send the shortcut at once. If the shortcut cannot be
+    ; sent (text field focused), fall back to the search, as before.
+    seenState := info.HasOwnProp("favoritesState") ? info.favoritesState : -1
+    seenAge := info.HasOwnProp("readTick") ? A_TickCount - info.readTick : -1
+    if (seenState = 0 && seenAge >= 0 && seenAge < 1000) {
+        panel := ""
+        if (!TrySwitchCategoryByShortcut("FAVORITE", categoryId, &panel)) {
+            panel := FindBrushCategoryPanel(categoryId)
+            if (!panel || !IsUiaElementAlive(panel))
+                throw Error("Favorites category not reachable")
+        }
+    } else {
+        panel := FindBrushCategoryPanel(categoryId)
+        if (!panel || !IsUiaElementAlive(panel)) {
+            if (!TrySwitchCategoryByShortcut("FAVORITE", categoryId, &panel))
+                throw Error("Favorites category not reachable")
+        }
     }
     if (!EnsureFavoriteTabSelected())
         throw Error("Could not open the Favorite tab.")
@@ -394,8 +412,17 @@ GetFavoriteTabElements(&favoriteTab, &recentTab)
         panelId := GetBrushCategoryPanelId("FAVORITE")
         favoriteTabId := panelId . ".frameBrushPresets.buttonShowFavoriteBrushes"
         recentTabId := panelId . ".frameBrushPresets.buttonShowBrushHistory"
-        FavoriteTabCache := FindRebelleElement({AutomationId: favoriteTabId})
-        RecentTabCache := FindRebelleElement({AutomationId: recentTabId})
+        ; Both tabs sit inside the Favorites frame: search that frame, not every Rebelle window.
+        favoritePanel := ""
+        try favoritePanel := FindBrushCategoryPanel(panelId)
+        if (favoritePanel) {
+            try FavoriteTabCache := favoritePanel.FindFirst({AutomationId: favoriteTabId})
+            try RecentTabCache := favoritePanel.FindFirst({AutomationId: recentTabId})
+        }
+        if (!FavoriteTabCache || !RecentTabCache) {
+            FavoriteTabCache := FindRebelleElement({AutomationId: favoriteTabId})
+            RecentTabCache := FindRebelleElement({AutomationId: recentTabId})
+        }
     }
 
     favoriteTab := FavoriteTabCache
@@ -963,30 +990,6 @@ SelectBrushOnce(info, key, activateWithMouse := false, knownPanel := "")
     return brush
 }
 
-GetBrushGroupName(brush)
-{
-    global NavWinExe
-
-    categoryId := "MainWindow.DockBrushes.PanelBrushPresets.frameToolSettings.FRAME_" . brush.category
-    for hwnd in WinGetList("ahk_group " . NavWinExe) {
-        try {
-            root := UIA.ElementFromHandle(hwnd)
-            categoryPanel := root.FindFirst({AutomationId: categoryId})
-            if (!categoryPanel)
-                continue
-            brushItem := FindBrushListItem(categoryPanel, brush.name)
-            if (!brushItem)
-                continue
-            groupContainer := brushItem.Parent.Parent
-            groupHeader := groupContainer.FindFirst({Type: "Text"})
-            if (groupHeader)
-                return groupHeader.Name
-        } catch {
-        }
-    }
-    return ""
-}
-
 ; =====================================
 ; PANEL INTERACTION REFRESH
 ; =====================================
@@ -1135,7 +1138,7 @@ GetCurrentToolId(hwnd := 0, searchAllWindows := false, knownRoot := "")
         for panelHwnd in panelHwnds {
             try {
                 root := (panelHwnd = hwnd && knownRoot) ? knownRoot : UIA.ElementFromHandle(panelHwnd)
-                panel := root.FindFirst({AutomationId: PropsPanelId})
+                panel := GetPropsPanel(panelHwnd, root)
                 if (!panel)
                     continue
 
@@ -1231,6 +1234,9 @@ GetBrushListPanel(panelId, periodic, hwnd := 0, knownRoot := "")
     if (periodic)
         return FindBrushListPanelCached(panelId)
 
+    ; The frames container, when known, answers for every window (docked or floating panels).
+    if (GetBrushFramesContainer())
+        return FindBrushCategoryPanel(panelId)
     ; Docked panels usually share the Properties window tree; search it before all Rebelle windows.
     if (knownRoot) {
         try {
@@ -1285,6 +1291,7 @@ FindBrushListPanelCached(panelId)
 GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
 {
     global NavWinExe, PropsPanelId, LastToolId, WaterEl, OpacityEl
+    global CachedBrushPanelHwnd
 
     if (!hwnd)
         hwnd := GetNavWindowHwnd()
@@ -1292,6 +1299,17 @@ GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
         return ""
 
     panelHwnds := searchAllWindows ? WinGetList("ahk_group " . NavWinExe) : [hwnd]
+    ; The window where the brush was found last time (CachedBrushPanelHwnd) is tried first: the
+    ; other Rebelle windows usually have no Properties panel, and each costs a tree search.
+    if (searchAllWindows && CachedBrushPanelHwnd) {
+        for index, candidate in panelHwnds {
+            if (candidate = CachedBrushPanelHwnd) {
+                panelHwnds.RemoveAt(index)
+                panelHwnds.InsertAt(1, candidate)
+                break
+            }
+        }
+    }
     for panelHwnd in panelHwnds {
         try {
             root := UIA.ElementFromHandle(panelHwnd)
@@ -1305,7 +1323,7 @@ GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
                 OpacityEl := ""
             }
 
-            panel := root.FindFirst({AutomationId: PropsPanelId})
+            panel := GetPropsPanel(panelHwnd, root)
             if (!panel)
                 continue
 
@@ -1327,8 +1345,9 @@ GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
 
             nameSource := ""
             favoriteName := ""
+            favoritesState := -1
             brushName := ResolveSelectedBrushName(category, &nameSource, &favoriteName
-                , periodic, panelHwnd, root)
+                , periodic, panelHwnd, root, &favoritesState)
             if (brushName = "") {
                 ; No brush list is on screen: keep the identity already known for this very
                 ; brush (same category, same label) instead of reading it from the label.
@@ -1356,6 +1375,12 @@ GetCurrentBrushInfo(hwnd := 0, searchAllWindows := false, periodic := false)
                 , nameSource: nameSource, labelToken: labelToken}
             if (favoriteName != "")
                 info.fullName := favoriteName
+            ; A non-periodic read searched every Rebelle window for Favorites, so this state can be
+            ; trusted for a moment (the periodic read may remember a stale "absent").
+            if (!periodic) {
+                info.favoritesState := favoritesState
+                info.readTick := A_TickCount
+            }
             return info
         } catch {
             continue
@@ -1475,7 +1500,7 @@ EnsurePropsElements()
     for hwnd in WinGetList("ahk_group " . NavWinExe) {
         try {
             root := UIA.ElementFromHandle(hwnd)
-            panel := root.FindFirst({AutomationId: PropsPanelId})
+            panel := GetPropsPanel(hwnd, root)
             if (!panel)
                 continue
 
@@ -1754,7 +1779,8 @@ ReadWater()
 
 EnsureHexElement()
 {
-    global HexEl, ColorHexId
+    global HexEl, ColorHexId, NavWinExe
+    static lastWideSearch := 0
     if (HexEl) {
         try {
             _ := HexEl.Name
@@ -1764,16 +1790,43 @@ EnsureHexElement()
         }
     }
 
+    hwnd := 0
     try {
         hwnd := GetNavWindowHwnd()
         if (!hwnd)
             return
         root := UIA.ElementFromHandle(hwnd)
         elHex := root.FindFirst({AutomationId: ColorHexId})
-        if (elHex)
+        if (elHex) {
             HexEl := elHex
+            return
+        }
     } catch {
         HexEl := ""
+    }
+    if (!hwnd)
+        return
+
+    ; Not in the active window (e.g. a floating panel without the color panel): the main window, then the
+    ; other Rebelle windows. At most once every 2 s after a miss: the field may really be absent.
+    if (A_TickCount - lastWideSearch < 2000)
+        return
+    lastWideSearch := A_TickCount
+    mainHwnd := GetMainNavWindowHwnd()
+    candidates := mainHwnd ? [mainHwnd] : []
+    for other in WinGetList("ahk_group " . NavWinExe)
+        if (other != mainHwnd)
+            candidates.Push(other)
+    for candidate in candidates {
+        if (candidate = hwnd)
+            continue                        ; already searched above
+        try {
+            elHex := UIA.ElementFromHandle(candidate).FindFirst({AutomationId: ColorHexId})
+            if (elHex) {
+                HexEl := elHex
+                return
+            }
+        }
     }
 }
 
@@ -2003,9 +2056,53 @@ TrySwitchCategoryByShortcut(category, categoryId, &panel)
     return false
 }
 
+; Brush category panels (FRAME_FAVORITE, FRAME_PAINT_...) are direct children of one container, and
+; Rebelle shows only one of them at a time. Looking at the container's children costs a few elements
+; instead of a search of every Rebelle window. The whole search stays the fallback when the container
+; is unknown or its children do not look like category frames.
 FindBrushCategoryPanel(categoryId)
 {
+    container := GetBrushFramesContainer()
+    if (container) {
+        try {
+            sawFrame := false
+            for child in container.FindAll({}, 2) {          ; 2 = direct children only
+                id := ""
+                try id := child.AutomationId
+                if (id = categoryId)
+                    return child
+                if InStr(id, ".FRAME_")
+                    sawFrame := true
+            }
+            if (sawFrame)
+                return ""                                     ; another frame is shown: this one is absent
+        } catch {
+        }
+    }
     return FindRebelleElement({AutomationId: categoryId})
+}
+
+; The parent of the brush category frames, kept while it is alive. After a miss it is not searched
+; again for 2 s, so a closed Brushes panel does not add a search to every lookup.
+GetBrushFramesContainer()
+{
+    global BrushFramesContainer, BrushFramesContainerMissTick
+    static containerId := "MainWindow.DockBrushes.PanelBrushPresets.frameToolSettings"
+
+    if (BrushFramesContainer) {
+        try {
+            offscreen := BrushFramesContainer.IsOffscreen     ; throws when the element no longer exists
+            if (!offscreen)
+                return BrushFramesContainer
+        } catch {
+        }
+        BrushFramesContainer := ""
+    }
+    if (BrushFramesContainerMissTick && A_TickCount - BrushFramesContainerMissTick < 2000)
+        return ""
+    BrushFramesContainer := FindRebelleElement({AutomationId: containerId})
+    BrushFramesContainerMissTick := BrushFramesContainer ? 0 : A_TickCount
+    return BrushFramesContainer
 }
 
 GetBrushCategoryButtonId(category)
@@ -2067,18 +2164,26 @@ WaitForNewFavorite(categoryId, before, timeoutMs, &after, &header, panel := "")
     return ""
 }
 
+; Selects the brush in Favorites > Sticky only: copies of the same brush in other Favorites groups
+; are never selected. Returns "selected" or "NOT selected : <reason>".
 SelectFavoriteBrush(name, panel := "")
 {
     global FavoritesTargetGroup
 
-    ; Same info shape as a sticky brush, with FAVORITE as category
-    ; The brush was just added to / found in the Sticky group: no need to look its group up.
-    group := FavoritesTargetGroup
-    info := {category: "FAVORITE", name: name, group: group}
-    key := StrLower("FAVORITE|" . name)
+    categoryId := GetBrushCategoryPanelId("FAVORITE")
     try {
-        SelectBrush(info, key, true, panel)
-        return "selected"
+        box := GetFavoritesBox(categoryId, panel)
+        header := box ? FindFavoriteGroupHeader(box) : ""
+        if (header) {
+            item := FindFavoriteGroupBrushItemInList(header, name, &status)
+            if (item && SelectStickyBrushItem(item, 500))
+                return "selected"
+        }
+        ; Not listed (the group may have folded, or the list was rebuilt): open Sticky and search
+        ; its list again, still in Sticky only.
+        if (SelectFavoriteBrushByOpeningGroup(name))
+            return "selected"
+        return "NOT selected : not found in Favorites > " . FavoritesTargetGroup
     } catch as err {
         return "NOT selected : " . err.Message
     }
@@ -2204,12 +2309,15 @@ GetFullBrushName(info)
     return info.name
 }
 
-ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hwnd := 0, knownRoot := "")
+; favoritesState (out): Favorites panel seen visible (1), hidden or absent (0), or not known (-1).
+ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hwnd := 0, knownRoot := ""
+    , &favoritesState := -1)
 {
     global BrushListPrevL, BrushListPrevF, BrushListLastSource
 
     source := ""
     favoriteName := ""
+    favoritesState := -1
 
     lname := "", lvis := false, fname := ""
     try {
@@ -2221,7 +2329,8 @@ ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hw
     try {
         ; Favorites keeps its selection while another category is shown: only a visible panel counts.
         fpanel := GetBrushListPanel(GetBrushCategoryPanelId("FAVORITE"), periodic, hwnd, knownRoot)
-        if (fpanel && !fpanel.IsOffscreen)
+        favoritesState := (fpanel && !fpanel.IsOffscreen) ? 1 : 0
+        if (favoritesState = 1)
             fname := GetSelectedListItemName(fpanel)
     } catch {
     }
@@ -2293,6 +2402,43 @@ CurrentToolHasNoWater()
     if (RegExMatch(LastToolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &m))
         return CategoryHasNoWater(m[1])
     return false
+}
+
+; The Properties container (PropsPanelId) of the window panelHwnd. It keeps its name and survives tool
+; changes (only the tool panel inside it changes), so it is kept with its window while it is alive,
+; instead of searching the whole window tree at every brush read. root: that window's UIA root.
+GetPropsPanel(panelHwnd, root)
+{
+    global PropsPanelId, PropsPanelCache, PropsPanelCacheHwnd
+
+    if (PropsPanelCache) {
+        alive := false
+        try alive := !PropsPanelCache.IsOffscreen          ; throws when the element no longer exists
+        ; Docking or floating the panel moves it to another window: check the window that holds it now.
+        ; Unknown owner (0): its window cannot be told, so it stays valid while that window exists.
+        owner := alive ? GetPropsPanelOwnerHwnd(PropsPanelCache) : 0
+        if (alive && WinExist("ahk_id " . PropsPanelCacheHwnd)
+            && !(owner && owner != PropsPanelCacheHwnd)) {
+            ; Rebelle has a single Properties panel: while it lives in another window, this one has none.
+            return (PropsPanelCacheHwnd = panelHwnd) ? PropsPanelCache : ""
+        }
+        PropsPanelCache := "", PropsPanelCacheHwnd := 0
+    }
+    panel := root.FindFirst({AutomationId: PropsPanelId})
+    if (panel) {
+        PropsPanelCache := panel
+        PropsPanelCacheHwnd := panelHwnd
+    }
+    return panel
+}
+
+; Top-level window that holds the Properties panel: its parent (the dock) has a window of its own
+; when floating. 0 when it has none (docked) or it cannot be read.
+GetPropsPanelOwnerHwnd(panel)
+{
+    hwnd := 0
+    try hwnd := panel.Parent.NativeWindowHandle
+    return hwnd ? DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr") : 0   ; 2 = GA_ROOT
 }
 
 GetPropsToolId(automationId)
