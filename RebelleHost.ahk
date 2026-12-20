@@ -8,18 +8,40 @@
 ;   E  Rebelle window
 ;   F  UIA primitives   G  Brush categories   H  Favorites groups and items   I  Brush name, water scan
 ; This is the layer to rewrite for another host application: the rest of the script only
-; calls these functions (GetCurrentBrushInfo, TryReadCurrentHex, ApplyStickyColor, SelectStickyBrush...).
-; Moved here without any change of code. What this file still takes from the main script:
+; calls these functions (GetCurrentBrushInfo, TryReadCurrentHex, WriteHexColor, SelectStickyBrush...).
+; ---- Interface: the only functions the rest of the script may call -------------------------
+;   Window   GetNavWindowHwnd, GetMainNavWindowHwnd, GetActiveNavWindowHwnd
+;   Brush    GetCurrentBrushInfo, GetFullBrushName, GetStickyPickerCategoryLabel,
+;            SelectStickyBrush, TrySelectStickyBrushFromCache,
+;            EnsureBrushInFavorites, CaptureStickyBrushValues,
+;            ReadStickyBrushAndColor, CacheCurrentBrush,
+;            RefreshCurrentBrush, IsBrushCacheFresh, ForceBrushCheck, GetCachedBrush, IsBrushKnown,
+;            IsOriginalBrush, IsFavoriteCopyBrush, IsBrushNameReliable, BrushWithIdentity,
+;            CacheRecalledStickyBrush, GetBrushPanelHwnd
+;   Favorites  CleanStickyFavoritesCore
+;   Color   TryReadCurrentHex, ReadHexColorFast, WriteHexColor, EnsureHexElement, HasHexField
+;   Water / opacity  ReadWater, ReadOpacity, ReadBrushOpacityFresh, TryReadBrushValues,
+;            WriteBrushValues, SetPropsElementsForCategory, EnsurePropsElements,
+;            PropsElementsMissing, HasOpacityField
+;   Canvas and panels  IsPointOnRebelleCanvas, IsPointInPaintModesPanel, GetColorDragTarget,
+;            RefreshUiAState
+; Every other function is internal. Moved here without any change of code. What this file still takes from the main script:
 ;   Utility functions left in BrushPad.ahk on purpose (generic, not Rebelle-specific):
 ;     ShowOSD (message on screen), NormalizeBrushName (text), SafeMapDelete (Map helper),
 ;     IsPhysicalLButtonDown (mouse state).
-;   Sticky model lookup (the only call into the Sticky data): FindStickyIdentityByFavoriteName.
-;   Globals of the main script read here (to be turned into parameters later):
-;     FavoritesTargetGroup, CachedBrushInfo, CachedBrushPanelHwnd, LastToolId, LastFavoriteGroupList,
-;     StickyGlobalTileKey, PureColor, NavWinExe, SyncAwaitingGesture, SyncIdleSafetyMs.
+;   Sticky model lookup (the only call into the Sticky data, kept on purpose: deep inside the brush
+;     read, see step 6 of the plan): FindStickyIdentityByFavoriteName.
+;   Globals of the main script read or written here (to be turned into parameters later):
+;     FavoritesTargetGroup, LastToolId, LastFavoriteGroupList,
+;     PureColor, SyncAwaitingGesture, SyncIdleSafetyMs.
+;   The current brush cache (CachedBrushInfo, BrushReadFailed...) is declared and used here only.
+;     A brush object is the host's: the rest of the script reads only key, category and name, and passes it back.
 ; =====================================================================
 
 ; ---- Rebelle UI identifiers and cached UIA elements -----------------------------------------
+global NavWinExe := "RebelleGroup"
+GroupAdd NavWinExe, "ahk_exe Rebelle 8.exe"
+GroupAdd NavWinExe, "ahk_exe Rebelle 7.exe"
 global PropsPanelId := "MainWindow.DockProperties.PanelControls"
 global PropsWaterSuffix := ".frameToolSettings.spinboxWater"
 global PropsOpacitySuffix := ".frameToolSettings.spinboxOpacity"
@@ -31,7 +53,6 @@ global OpacityEl := ""
 global HexEl := ""
 global LastWaterValue := 50
 global LastOpacityValue := 100
-global BrushUiaCache := Map()
 global StickyItemCache := Map()
 global StickyFavoritesCacheDirty := false
 global StickyCacheWindowSig := ""
@@ -49,6 +70,13 @@ global BrushFramesContainer := ""        ; parent of the brush category frames (
 global BrushFramesContainerMissTick := 0 ; when it was last searched and not found
 global PropsPanelCache := ""             ; Properties container (PropsPanelId), see GetPropsPanel
 global PropsPanelCacheHwnd := 0          ; the window it was found in
+; ---- Current brush cache: the last read of the current brush and when to read it again (RefreshCurrentBrush)
+global CachedBrushInfo := ""             ; the brush read last ({key, category, name, hwnd, nameSource...}), "" = none
+global BrushReadFailed := false          ; the last periodic read of the current brush found none (tool without brush)
+global CachedBrushHwnd := 0              ; the Rebelle window that was read
+global CachedBrushPanelHwnd := 0         ; the window where the brush panel was found (docked or floating)
+global LastBrushCheck := 0               ; last quick read in the brush panel window
+global LastBrushSearch := 0              ; last search through every Rebelle window
 
 ; =====================================================================
 ; Favorites panel: groups, tabs, brush items, delete
@@ -580,6 +608,384 @@ IsRebelleDeleteConfirmation(hwnd, expectedPid, expectedNames)
     }
 }
 
+; =====================================
+; FAVORITES CLEANUP, BRUSH READ AND CACHE
+; =====================================
+; Reads the current brush and Rebelle's HEX color (the context of every Sticky command).
+; quiet = no OSD on failure (prefetch while waiting for a 2nd press).
+ReadStickyBrushAndColor(&brush, &color, quiet := false)
+{
+    brush := ""
+    color := ""
+    hwnd := GetNavWindowHwnd()
+    if (!hwnd) {
+        if (!quiet)
+            ShowOSD("Rebelle window was not found.", 2500)
+        return false
+    }
+    brush := GetCurrentBrushInfo(hwnd, true)
+    if (!IsObject(brush)) {
+        if (!quiet)
+            ShowOSD("Cannot identify the current brush.", 3000)
+        return false
+    }
+    CacheCurrentBrush(brush, hwnd, true)
+    if (!TryReadCurrentHex(&color)) {
+        if (!quiet)
+            ShowOSD("Cannot read Rebelle's current HEX color.", 3000)
+        return false
+    }
+    return true
+}
+
+CacheCurrentBrush(brush, navHwnd, searchedAllWindows := false)
+{
+    global CachedBrushInfo, CachedBrushHwnd, CachedBrushPanelHwnd
+    global LastBrushCheck, LastBrushSearch, BrushReadFailed
+
+    BrushReadFailed := false
+    CachedBrushInfo := brush
+    CachedBrushHwnd := navHwnd
+    CachedBrushPanelHwnd := brush.hwnd
+    LastBrushCheck := A_TickCount
+    if (searchedAllWindows)
+        LastBrushSearch := A_TickCount
+}
+
+; Periodic read of the current brush (SyncDotColor), at its own pace: another Rebelle window or no brush
+; panel known = search every window (at most every 500 ms); otherwise a quick read in the brush panel
+; window (every 450 ms) and a full search every second. Returns the cached brush ("" = none).
+; While Alt is held (Rebelle's pipette, rule 11), Rebelle shows its pipette tool: not a brush change,
+; so the cached brush is kept (the pad in use stays the same) and read again once Alt is released.
+RefreshCurrentBrush(hwnd)
+{
+    global CachedBrushInfo, CachedBrushHwnd, CachedBrushPanelHwnd
+    global LastBrushCheck, LastBrushSearch, BrushReadFailed
+
+    panelCacheInvalid := !IsObject(CachedBrushInfo)
+        || !CachedBrushPanelHwnd || !WinExist("ahk_id " . CachedBrushPanelHwnd)
+    altHeld := GetKeyState("Alt", "P")
+    if (altHeld) {
+    } else if (hwnd != CachedBrushHwnd
+        || (panelCacheInvalid && A_TickCount - LastBrushSearch >= 500)) {
+        brush := GetCurrentBrushInfo(hwnd, true, true)
+        if (IsObject(brush))
+            CacheCurrentBrush(brush, hwnd, true)
+        else {
+            CachedBrushInfo := ""
+            CachedBrushHwnd := hwnd
+            CachedBrushPanelHwnd := 0
+            LastBrushSearch := A_TickCount
+            BrushReadFailed := true
+        }
+    } else if (!panelCacheInvalid && A_TickCount - LastBrushCheck >= 450) {
+        brush := GetCurrentBrushInfo(CachedBrushPanelHwnd, false, true)
+        LastBrushCheck := A_TickCount
+        if (IsObject(brush))
+            CacheCurrentBrush(brush, hwnd)
+        else
+            BrushReadFailed := true     ; tool without brush: the cached one is no longer the current tool
+
+        if (A_TickCount - LastBrushSearch >= 1000) {
+            fullBrushInfo := GetCurrentBrushInfo(hwnd, true, true)
+            if (IsObject(fullBrushInfo))
+                CacheCurrentBrush(fullBrushInfo, hwnd, true)
+            else
+                LastBrushSearch := A_TickCount
+        }
+    }
+    return CachedBrushInfo
+}
+
+; Is a brush cached for this Rebelle window? (SyncDotColor may then skip its reads while nothing was touched)
+IsBrushCacheFresh(hwnd)
+{
+    global CachedBrushInfo, CachedBrushHwnd
+
+    return IsObject(CachedBrushInfo) && hwnd = CachedBrushHwnd
+}
+
+; The next RefreshCurrentBrush reads the brush panel again at once
+ForceBrushCheck()
+{
+    global LastBrushCheck
+
+    LastBrushCheck := 0
+}
+
+; The brush read last ("" = none). onlyIfCurrent: "" too when the last read found no brush (tool without brush).
+; The object is for the host: the rest of the script reads only key, category and name, and passes it back.
+GetCachedBrush(onlyIfCurrent := false)
+{
+    global CachedBrushInfo, BrushReadFailed
+
+    return (onlyIfCurrent && BrushReadFailed) ? "" : CachedBrushInfo
+}
+
+; Is a brush known for the current tool? (a brush cached and the last read found one)
+IsBrushKnown()
+{
+    global CachedBrushInfo, BrushReadFailed
+
+    return IsObject(CachedBrushInfo) && !BrushReadFailed
+}
+
+; The original brush, selected in its category list (not its Favorites copy): never a Sticky
+IsOriginalBrush(brush)
+{
+    return IsObject(brush) && brush.HasOwnProp("nameSource") && brush.nameSource = "list"
+}
+
+; The Favorites copy of the brush (the one a Sticky recalls)
+IsFavoriteCopyBrush(brush)
+{
+    return IsObject(brush) && brush.HasOwnProp("nameSource") && brush.nameSource = "favorite"
+}
+
+; Is the brush name complete? Not when it was read from the Properties label, which Rebelle may truncate.
+IsBrushNameReliable(brush)
+{
+    return !(brush.HasOwnProp("nameSource") && brush.nameSource = "label")
+}
+
+; The same brush (same category and window) with the stored identity of a Sticky (name and key)
+BrushWithIdentity(brush, name, key)
+{
+    return {category: brush.category, name: name, key: key, hwnd: brush.hwnd, nameSource: "sticky"}
+}
+
+; The window where the brush panel was found last (Properties may be docked or floating) if it still
+; exists, otherwise the given Rebelle window
+GetBrushPanelHwnd(navHwnd)
+{
+    global CachedBrushPanelHwnd
+
+    return (CachedBrushPanelHwnd && WinExist("ahk_id " . CachedBrushPanelHwnd))
+        ? CachedBrushPanelHwnd : navHwnd
+}
+
+; After a Sticky recall: its Favorites copy is the current brush (cached in the brush panel window)
+CacheRecalledStickyBrush(category, name, key, navHwnd)
+{
+    CacheCurrentBrush({category: category, name: name, key: key, hwnd: GetBrushPanelHwnd(navHwnd)
+        , nameSource: "favorite"}, navHwnd, true)
+}
+
+; used: Map of the normalized brush names still used by a pad (built by the caller).
+; Returns the number of orphan brushes left in Favorites > Sticky, or -1 when stopped before the end.
+CleanStickyFavoritesCore(used, isRetry := false)
+{
+    global FavoritesTargetGroup, StickyGroupHeaderCache
+
+    mainHwnd := GetMainNavWindowHwnd()
+    if (!mainHwnd) {
+        ShowOSD("Cannot find Rebelle's main window.", 3000)
+        return -1
+    }
+    WinActivate("ahk_id " . mainHwnd)
+    if (!WinWaitActive("ahk_id " . mainHwnd, , 2)) {
+        ShowOSD("Rebelle could not be activated.", 3000)
+        return -1
+    }
+
+    ShowOSD("Looking for orphan brushes...", 3000)
+    try {
+        EnsureFavoriteStickyGroupOpen(&header)
+    } catch as err {
+        ShowOSD(err.Message, 3500)
+        return -1
+    }
+    StickyGroupHeaderCache := header
+    if (!IsFavoriteStickyHeaderValid(header)) {
+        ShowOSD("Could not check Favorites > " . FavoritesTargetGroup . ".", 3500)
+        return -1
+    }
+
+    ; One read of the group: keep the brushes without any pad.
+    orphans := []
+    list := ""
+    try {
+        list := header.Parent.Parent.Parent.FindFirst({Type: "List"})
+        if (!list)
+            throw Error("list not found")
+        for item in list.FindAll({Type: "ListItem"}) {
+            try {
+                itemName := item.Name
+                if (itemName != "" && !used.Has(NormalizeBrushName(itemName)))
+                    orphans.Push({name: itemName, item: item})
+            }
+        }
+    } catch {
+        ShowOSD("Could not read Favorites > " . FavoritesTargetGroup . ".", 3500)
+        return -1
+    }
+    if (!orphans.Length) {
+        ShowOSD("No orphan brush in Favorites > " . FavoritesTargetGroup . ".", 2500)
+        return 0
+    }
+
+    ShowOSD("Selecting " . orphans.Length . " orphan brush(es)...", 3000)
+    selectedItems := []
+    expectedNames := []
+    try {
+        SelectFavoriteGroup(header)
+        Sleep 80
+        try list.SetFocus()                 ; the keyboard focus must be in the Favorites list, not on the canvas
+        for index, orphan in orphans {
+            item := orphan.item
+            if (!IsUiaElementAlive(item)) {
+                item := FindStickyFavoriteBrushItem(orphan.name, &membership, &header)
+                if (membership != "found" || !item)
+                    throw Error("Could not find '" . orphan.name . "' in Favorites > "
+                        . FavoritesTargetGroup . ".")
+            }
+            ; First brush: normal click; the following ones: Ctrl+click (multiple selection).
+            if (index = 1) {
+                item.Click("left", 1, "", "", false, 0)
+            } else {
+                Send "{Ctrl down}"
+                try {
+                    item.Click("left", 1, "", "", false, 0)
+                } finally {
+                    Send "{Ctrl up}"
+                }
+            }
+            if (!WaitBrushSelected(item, 500))
+                throw Error("Could not select '" . orphan.name . "' in Favorites > "
+                    . FavoritesTargetGroup . ".")
+            selectedItems.Push(item)
+            expectedNames.Push(orphan.name)
+        }
+    } catch as err {
+        ShowOSD(err.Message . " Nothing was deleted.", 3500)
+        return -1
+    }
+
+    ; Last check before the delete shortcut (Favorites panel, selection and keyboard focus).
+    ; Selecting a different brush makes Rebelle give the focus back to the canvas, so the focus
+    ; is recovered here without losing the multiple selection. The check stays the safety net.
+    start := A_TickCount
+    why := ""
+    attempt := 0
+    while (!CanSendBrushDelete(selectedItems, &why, "Clean Sticky Favorites")) {
+        if (A_TickCount - start >= 1500) {
+            ; A second pass from scratch has always worked after a first failure: try it once.
+            if (!isRetry) {
+                Sleep 150
+                return CleanStickyFavoritesCore(used, true)
+            }
+            focusInfo := ""
+            try {
+                f := UIA.GetFocusedElement()
+                focusInfo := " | focus: " . f.AutomationId . " / " . f.Type
+            }
+            ShowOSD("Not deleted (" . why . ")" . focusInfo . ".", 5000)
+            return -1
+        }
+        attempt += 1
+        lastItem := selectedItems[selectedItems.Length]
+        try {
+            if (attempt = 1) {
+                list.SetFocus()
+            } else if (selectedItems.Length = 1) {
+                ; Already selected brush: a plain click only gives the focus back to the list.
+                lastItem.Click("left", 1, "", "", false, 0)
+            } else if (attempt = 2) {
+                ; Deselect, then reselect the last brush with Ctrl+click: the brush is already the
+                ; current one, so the focus stays in the list.
+                Send "{Ctrl down}"
+                try {
+                    lastItem.Click("left", 1, "", "", false, 0)
+                    Sleep 60
+                    lastItem.Click("left", 1, "", "", false, 0)
+                } finally {
+                    Send "{Ctrl up}"
+                }
+                WaitBrushSelected(lastItem, 500)
+            } else {
+                list.SetFocus()
+            }
+        }
+        Sleep 80
+    }
+
+    Send "^{Backspace}"
+    Sleep 120
+    confirmationHwnd := WaitForRebelleConfirmation(mainHwnd, expectedNames, 3000)
+    if (!confirmationHwnd) {
+        ShowOSD("Rebelle's deletion confirmation was not detected; nothing was deleted.", 3500)
+        return -1
+    }
+    if (!WinWaitClose("ahk_id " . confirmationHwnd, , 60)) {
+        ShowOSD("Deletion was not confirmed.", 3500)
+        return -1
+    }
+
+    ; The confirmation modal swallowed the key-up events of "^{Backspace}"
+    ; above, so Rebelle/Qt keeps a stale chord: pressing Ctrl alone later
+    ; reformed Ctrl+Backspace and reopened the deletion dialog. Any key
+    ; event resynchronizes Qt, so purge the stuck keys, then send one
+    ; complete press/release of an inert key (F24 is unused here) to force
+    ; that resync while the focus is back in Rebelle's main window.
+    if (WinActive("ahk_id " . mainHwnd)) {
+        Send "{Backspace up}"
+        Sleep 10
+        Send "{Ctrl up}"
+        Sleep 10
+        Send "{F24}"
+        Sleep 40
+    }
+
+    ; Count what Rebelle really removed.
+
+    removed := 0
+    for orphan in orphans {
+        if (WaitForStickyFavoriteRemoval(orphan.name, 1000, &membership))
+            removed += 1
+    }
+    InvalidateStickyItemsAfterFavoriteRemoval()
+    ShowOSD(removed . " orphan brush(es) removed from Favorites > " . FavoritesTargetGroup . ".", 3000)
+    return orphans.Length - removed
+}
+
+; Confirms removal with repeated fresh searches of Favorites > Sticky.
+WaitForStickyFavoriteRemoval(brushName, timeoutMs, &status)
+{
+    global LastFavoriteGroupList
+
+    start := A_TickCount
+    missingReads := 0
+    loop {
+        FindStickyFavoriteBrushItem(brushName, &status, &header)
+        if (status = "missing" && IsObject(LastFavoriteGroupList)) {
+            missingReads += 1
+            if (missingReads >= 2)
+                return true
+        } else {
+            missingReads := 0
+        }
+        if (A_TickCount - start >= timeoutMs)
+            return false
+        Sleep 120
+    }
+}
+
+WaitForRebelleConfirmation(mainHwnd, expectedNames, timeoutMs)
+{
+    try pid := WinGetPID("ahk_id " . mainHwnd)
+    catch
+        return 0
+
+    start := A_TickCount
+    while (A_TickCount - start < timeoutMs) {
+        for hwnd in WinGetList("ahk_pid " . pid)
+            if (IsRebelleDeleteConfirmation(hwnd, pid, expectedNames))
+                return hwnd
+        Sleep 50
+    }
+    return 0
+}
+
 ; =====================================================================
 ; Sticky brush recall: UIA item cache and selection
 ; =====================================================================
@@ -629,43 +1035,6 @@ IsStickyItemValid(item, wanted)
     } catch {
         return false
     }
-}
-
-GetStickyItemFromCache(wanted)
-{
-    global StickyItemCache, StickyListCache, StickyCacheWindowSig
-
-    ; A different set of Rebelle windows (panel floating <-> docked) makes every cached element stale.
-    sig := GetRebelleWindowSig()
-    if (sig != StickyCacheWindowSig) {
-        ClearStickyUiaCache()
-        StickyCacheWindowSig := sig
-    }
-
-    if (StickyItemCache.Has(wanted)) {
-        item := StickyItemCache[wanted]
-        if IsStickyItemValid(item, wanted)
-            return item
-        StickyItemCache.Delete(wanted)
-    }
-    if (!StickyListCache || !IsUiaElementAlive(StickyListCache)) {
-        StickyListCache := ""
-        return ""
-    }
-    ; The Sticky group list is known and visible: only look inside it (no root search).
-    try {
-        for candidate in StickyListCache.FindAll({Type: "ListItem"}) {
-            try {
-                if (NormalizeBrushName(candidate.Name) = wanted) {
-                    StickyItemCache[wanted] := candidate
-                    return candidate
-                }
-            }
-        }
-    } catch {
-        StickyListCache := ""
-    }
-    return ""
 }
 
 TrySelectStickyBrushFromCache(info, brushKey, contextReady := false)
@@ -832,35 +1201,6 @@ SelectStickyBrush(info, brushKey)
 ; Brush reading and selection (current brush, tool id, lists, panels)
 ; =====================================================================
 
-GetCachedElement(cacheKey)
-{
-    global BrushUiaCache
-
-    if (!BrushUiaCache.Has(cacheKey))
-        return ""
-    el := BrushUiaCache[cacheKey]
-    if (IsUiaElementAlive(el))
-        return el
-    BrushUiaCache.Delete(cacheKey)
-    return ""
-}
-
-GetCachedBrushItem(cacheKey, name)
-{
-    global BrushUiaCache
-
-    el := GetCachedElement(cacheKey)
-    if (!el)
-        return ""
-    try {
-        if (StrLower(Trim(el.Name)) = StrLower(name))
-            return el
-    } catch {
-    }
-    BrushUiaCache.Delete(cacheKey)
-    return ""
-}
-
 IsTextFieldFocused()
 {
     try {
@@ -869,125 +1209,6 @@ IsTextFieldFocused()
     } catch {
         return false
     }
-}
-
-SelectBrush(info, key, activateWithMouse := false, knownPanel := "")
-{
-    global BrushUiaCache, CategorySwitched
-
-    panelKey := "panel|" . info.category
-    itemKey := "item|" . key
-    buttonId := GetBrushCategoryButtonId(info.category)
-    buttonKey := "btn|" . buttonId
-
-    hadCache := BrushUiaCache.Has(panelKey) || BrushUiaCache.Has(itemKey)
-        || BrushUiaCache.Has(buttonKey)
-    CategorySwitched := false
-    try {
-        SelectBrushOnce(info, key, activateWithMouse, knownPanel)
-        return
-    } catch as err {
-        if (!hadCache)
-            throw err
-    }
-
-    SafeMapDelete(BrushUiaCache, panelKey)
-    SafeMapDelete(BrushUiaCache, itemKey)
-    SafeMapDelete(BrushUiaCache, buttonKey)
-    CategorySwitched := false
-    SelectBrushOnce(info, key, activateWithMouse)
-}
-
-SelectBrushOnce(info, key, activateWithMouse := false, knownPanel := "")
-{
-    global BrushUiaCache, CategorySwitched, CachedBrushInfo
-    global FavoritesTargetGroup
-
-    categoryId := GetBrushCategoryPanelId(info.category)
-    panelKey := "panel|" . info.category
-    itemKey := "item|" . key
-
-    currentCategory := IsObject(CachedBrushInfo) ? CachedBrushInfo.category : ""
-    categoryPanel := ""
-    if (currentCategory = info.category)
-        categoryPanel := GetCachedElement(panelKey)
-    else {
-        SafeMapDelete(BrushUiaCache, panelKey)
-        SafeMapDelete(BrushUiaCache, itemKey)
-    }
-    if (!categoryPanel && knownPanel && IsUiaElementAlive(knownPanel))
-        categoryPanel := knownPanel
-    if (!categoryPanel)
-        categoryPanel := FindBrushCategoryPanel(categoryId)
-
-    if (!categoryPanel && TrySwitchCategoryByShortcut(info.category, categoryId, &categoryPanel)) {
-        CategorySwitched := true
-    }
-    if (!categoryPanel) {
-        buttonId := GetBrushCategoryButtonId(info.category)
-        if (buttonId = "")
-            throw Error("Cannot switch to brush category: " . info.category)
-        buttonKey := "btn|" . buttonId
-        categoryButton := GetCachedElement(buttonKey)
-        if (!categoryButton) {
-            categoryButton := FindRebelleElement({AutomationId: buttonId})
-            if (!categoryButton)
-                throw Error("Brush category button was not found: " . buttonId)
-            BrushUiaCache[buttonKey] := categoryButton
-        }
-        PerformUiaActionWithoutMouse(categoryButton, "switch brush category")
-        CategorySwitched := true
-
-        Loop 60 {
-            categoryPanel := FindBrushCategoryPanel(categoryId)
-            if (categoryPanel && IsUiaElementAlive(categoryPanel))
-                break
-            Sleep 30
-        }
-    }
-    if (!categoryPanel)
-        throw Error("Brush category panel was not found: " . info.category)
-
-    if (info.group != "") {
-        if (StrLower(info.category) != "favorite"
-            || NormalizeBrushName(info.group) != NormalizeBrushName(FavoritesTargetGroup))
-            throw Error("Unexpected brush group for Favorites selection: " . info.group)
-
-        groupHeader := categoryPanel.FindFirst({Name: info.group, Type: "Text"})
-        if (!groupHeader)
-            throw Error("Brush group was not found: " . info.group)
-        openResult := EnsureFavoriteGroupOpen(groupHeader)
-
-        ; Already open (1): the panel is unchanged. Only re-read it after we opened the group.
-        if (openResult != 1 || !IsUiaElementAlive(categoryPanel))
-            categoryPanel := FindBrushCategoryPanel(categoryId)
-        if (!categoryPanel)
-            throw Error("Favorites panel disappeared after opening Sticky.")
-        SafeMapDelete(BrushUiaCache, itemKey)
-    }
-    BrushUiaCache[panelKey] := categoryPanel
-
-    if (CategorySwitched)
-        SafeMapDelete(BrushUiaCache, itemKey)
-    brush := GetCachedBrushItem(itemKey, info.name)
-    if (!brush)
-        brush := FindBrushListItem(categoryPanel, info.name)
-    if (brush && CategorySwitched)
-        WaitUiaElementSettled(brush, 500)
-    if (brush && (activateWithMouse || !IsBrushSelected(brush)))
-        SelectBrushItem(brush, activateWithMouse, 250)
-
-    if (!brush)
-        throw Error("Brush was not found in the category: " . info.name)
-
-    if (!IsBrushSelected(brush)) {
-        SelectBrushItem(brush, activateWithMouse, 400)
-    }
-    if (!IsBrushSelected(brush))
-        throw Error("Rebelle did not select the brush.")
-
-    BrushUiaCache[itemKey] := brush
-    return brush
 }
 
 ; =====================================
@@ -1193,33 +1414,6 @@ GetSelectedListItemName(panel)
         }
     }
     return hiddenName
-}
-
-; Exact (never substring) lookup of a ListItem by brush name inside a panel.
-FindBrushListItem(panel, name)
-{
-    wanted := NormalizeBrushName(name)
-    if (!panel || wanted = "")
-        return ""
-    ; Fast path: UIA name search, accepted only when the name is exactly the wanted one.
-    try {
-        item := panel.FindFirst({Name: name, Type: "ListItem"})
-        if (item && NormalizeBrushName(item.Name) = wanted)
-            return item
-    } catch {
-    }
-    ; A short name can hit a longer one first ("Ink" / "Ink Pen"): scan for the exact match.
-    try {
-        for item in panel.FindAll({Type: "ListItem"}) {
-            try {
-                if (NormalizeBrushName(item.Name) = wanted)
-                    return item
-            } catch {
-            }
-        }
-    } catch {
-    }
-    return ""
 }
 
 ; Full name of the brush currently selected, read from the lists only (never from the Properties
@@ -1454,38 +1648,6 @@ SetPropsElementsForCategory(category)
     EnsurePropsElements()
 }
 
-ApplyGlobalColor(color)
-{
-    global HexEl, PureColor, StickyGlobalTileKey
-
-    if (!RegExMatch(color, "i)^[0-9a-f]{6}$")) {
-        ShowOSD("Global color is unavailable.", 2500)
-        return false
-    }
-    EnsureHexElement()
-    if (!HexEl) {
-        ShowOSD("Global color not applied: HEX field unavailable.", 3000)
-        return false
-    }
-    try {
-        HexEl.Value := color
-    } catch as err {
-        HexEl := ""
-        ShowOSD("Global color not applied: " . err.Message, 3500)
-        return false
-    }
-    NoteRebelleColorWritten(color)      ; written by BrushPad: not a change made by the user
-    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
-        ShowOSD("Global color update could not be confirmed.", 3000)
-        return false
-    }
-    PureColor := color
-    EnsurePropsElements()
-    values := GetPadValues(StickyGlobalTileKey)         ; water / opacity of the Global in use
-    WriteBrushValues(values.water, values.opacity, false)
-    return true
-}
-
 ; =====================================
 ; WATER / OPACITY SPINBOXES
 ; =====================================
@@ -1548,75 +1710,46 @@ PropsElementsMissing()
     return !OpacityEl || (!WaterEl && !CurrentToolHasNoWater())
 }
 
-ApplyStickyColor(brush, color)
+; Water / opacity shown by the Properties fields, read now (no cached value, no clamp).
+; False when they cannot be read. water = "" when the tool has no Water field.
+TryReadBrushValues(&water, &opacity)
 {
-    global HexEl, PureColor
+    global WaterEl, OpacityEl
 
-    EnsureHexElement()
-    if (!HexEl) {
-        ShowOSD("Sticky color not applied: HEX field unavailable.", 3000)
-        return false
-    }
-
+    water := "", opacity := ""
     try {
-        currentValue := HexEl.Value
-    } catch as err {
-        HexEl := ""
-        ShowOSD("Sticky color not applied: cannot read HEX field.`n" . err.Message, 3500)
+        if (WaterEl)
+            water := Integer(WaterEl.Value)
+        opacity := Integer(OpacityEl.Value)
+    } catch {
         return false
     }
-
-    if (currentValue && RegExMatch(currentValue, "i)#?([0-9a-f]{6})\b", &match)
-        && StrUpper(match[1]) = color) {
-        PureColor := color
-        NoteRebelleColorWritten(color)
-        return true
-    }
-
-    try {
-        HexEl.Value := color
-    } catch as err {
-        ShowOSD("Sticky color not applied to " . brush.name . ".`n" . err.Message, 3500)
-        return false
-    }
-    NoteRebelleColorWritten(color)      ; written by BrushPad: not a change made by the user
-
-    actualColor := ""
-    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
-        ShowOSD("HEX update could not be confirmed for " . brush.name
-            . ". Expected #" . color . (actualColor != "" ? ", read #" . actualColor : ""), 3500)
-        return false
-    }
-
     return true
 }
 
-ApplyReturnGlobalColor(brush, color)
+HasOpacityField()
+{
+    global OpacityEl
+
+    return OpacityEl ? true : false
+}
+
+; Writes color into Rebelle's HEX field (no read-back: the caller confirms with TryReadCurrentHex).
+; Returns "" when written, "field" when the HEX field is unavailable, else the error message.
+WriteHexColor(color)
 {
     global HexEl
 
     EnsureHexElement()
-    if (!HexEl) {
-        ShowOSD("Global HEX not restored: HEX field unavailable.", 3000)
-        return false
-    }
-
+    if (!HexEl)
+        return "field"
     try {
         HexEl.Value := color
     } catch as err {
-        ShowOSD("Global HEX not restored after " . brush.name . ".`n" . err.Message, 3500)
-        return false
+        HexEl := ""
+        return err.Message
     }
-    NoteRebelleColorWritten(color)      ; written by BrushPad: not a change made by the user
-
-    actualColor := ""
-    if (!TryReadCurrentHex(&actualColor) || actualColor != color) {
-        ShowOSD("Global HEX restore could not be confirmed after " . brush.name
-            . ". Expected #" . color . (actualColor != "" ? ", read #" . actualColor : ""), 3500)
-        return false
-    }
-
-    return true
+    return ""
 }
 
 ; Returns true when every value that could be written was written. With silent := true a
@@ -1777,6 +1910,12 @@ ReadWater()
     return LastWaterValue
 }
 
+HasHexField()
+{
+    global HexEl
+    return HexEl ? true : false
+}
+
 EnsureHexElement()
 {
     global HexEl, ColorHexId, NavWinExe
@@ -1893,6 +2032,13 @@ GetNavWindowHwnd()
     return hwnd ? hwnd : WinExist("ahk_group " . NavWinExe)
 }
 
+; Rebelle window in the foreground, 0 when Rebelle is not the active application.
+GetActiveNavWindowHwnd()
+{
+    global NavWinExe
+    return WinActive("ahk_group " . NavWinExe)
+}
+
 ; ---- More Rebelle state (moved with the functions that use it) -------------------------------
 ; Brush categories without a Water field (pencils...): learned once per category from the
 ; Properties panel. Value 0 = "water not applicable" for those brushes.
@@ -1916,28 +2062,6 @@ IsUiaElementAlive(el)
     }
 }
 
-WaitUiaElementSettled(el, timeoutMs := 500)
-{
-    start := A_TickCount
-    prev := ""
-    Loop {
-        cur := ""
-        try {
-            if (!el.IsOffscreen) {
-                r := el.BoundingRectangle
-                if (r.r > r.l && r.b > r.t)
-                    cur := r.l . "," . r.t . "," . r.r . "," . r.b
-            }
-        }
-        if (cur != "" && cur = prev)
-            return true
-        prev := cur
-        if (A_TickCount - start >= timeoutMs)
-            return false
-        Sleep 40
-    }
-}
-
 IsBrushSelected(el)
 {
     try {
@@ -1957,12 +2081,6 @@ WaitBrushSelected(el, timeoutMs)
             return false
         Sleep 15
     }
-}
-
-PerformUiaActionWithoutMouse(el, actionDescription)
-{
-    if (!el.Click())
-        throw Error("UI Automation could not " . actionDescription . " without mouse input.")
 }
 
 ; =====================================================================
@@ -2281,15 +2399,6 @@ SelectStickyBrushItem(item, timeoutMs)
         throw Error("Refusing to select a brush while the mouse button is down.")
     item.Click("left", 1, "", "", false, 0)
     return WaitBrushSelected(item, timeoutMs)
-}
-
-SelectBrushItem(brush, activateWithMouse, timeoutMs)
-{
-    if (activateWithMouse)
-        brush.Click("left", 1, "", "", false, 0)
-    else
-        PerformUiaActionWithoutMouse(brush, "select brush")
-    return WaitBrushSelected(brush, timeoutMs)
 }
 
 ; =====================================================================

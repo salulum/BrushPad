@@ -151,7 +151,7 @@ BuildMiniStickyClusters(categoryEntries, ui, nameY, perCluster := 8, tilesTopY :
 
 ; Mini palette: entries grouped by category, and the order of the categories
 ; (Global first, then the known categories in a fixed order, then the others in Map order).
-MiniCategoryGroups(entries)
+PadCategoryGroups(entries)
 {
     groups := Map()
     for entry in entries {
@@ -177,9 +177,77 @@ MiniCategoryGroups(entries)
     return {groups: groups, categories: categories}
 }
 
+; Entries of each category regrouped by brush (brushKey), brushes in the order they first appear.
+; groups: Map category -> [entries] (from PadCategoryGroups). Returns a new Map, same keys.
+PadGroupByBrush(groups)
+{
+    result := Map()
+    for category, items in groups {
+        brushGroups := Map(), brushOrder := []
+        for entry in items {
+            if (!brushGroups.Has(entry.brushKey)) {
+                brushGroups[entry.brushKey] := []
+                brushOrder.Push(entry.brushKey)
+            }
+            brushGroups[entry.brushKey].Push(entry)
+        }
+        ordered := []
+        for brushKey in brushOrder
+            for entry in brushGroups[brushKey]
+                ordered.Push(entry)
+        result[category] := ordered
+    }
+    return result
+}
+
+; Big group placement: the corner steps back (left in Horizontal, up in Vertical) while the group does not
+; fit the screen; then the group size (Global pads included) and the corner: centered on the first show,
+; otherwise kept on screen. buildAt(x, y) -> positions (BuildBigStickyPositions, other arguments fixed by
+; the caller). sizes: {tileSize, tileGap, nameH, liveH, blockW}. Returns {layoutData, x, y, groupW, groupH}.
+PlaceBigGroup(layout, x, y, mon, sizes, globalKeys, centerOnFirstShow, buildAt)
+{
+    tileSize := sizes.tileSize, tileGap := sizes.tileGap, nameH := sizes.nameH, liveH := sizes.liveH
+    workW := mon.r - mon.l, workH := mon.b - mon.t
+    layoutData := buildAt(x, y)
+    if (layout = "Horizontal") {
+        while (layoutData.height > workH && x > mon.l) {
+            nextX := Max(mon.l, x - tileSize - tileGap)
+            if (nextX = x)
+                break
+            x := nextX
+            layoutData := buildAt(x, y)
+        }
+    } else {
+        while (layoutData.width > workW && y > mon.t) {
+            nextY := Max(mon.t, y - (tileSize + nameH + liveH + tileGap))
+            if (nextY = y)
+                break
+            y := nextY
+            layoutData := buildAt(x, y)
+        }
+    }
+    groupW := layoutData.width, groupH := layoutData.height
+    for globalKey in globalKeys {
+        globalPos := layoutData.tiles[globalKey]
+        groupW := Max(groupW, globalPos.x + tileSize)
+        groupH := Max(groupH, globalPos.y + tileSize + liveH + 1)
+    }
+    if (centerOnFirstShow) {
+        x := mon.l + Max(0, (workW - groupW) // 2)
+        y := mon.t + Max(0, (workH - groupH) // 2)
+    } else {
+        if (layout = "Vertical")
+            x := groupW <= workW ? Max(mon.l, Min(x, mon.r - groupW)) : mon.l
+        else
+            x := Max(mon.l, Min(x, mon.r - sizes.blockW))
+        y := groupH <= workH ? Max(mon.t, Min(y, mon.b - groupH)) : mon.t
+    }
+    return {layoutData: layoutData, x: x, y: y, groupW: groupW, groupH: groupH}
+}
+
 ; Mini palette: positions of the tiles, category labels (logo or title) and brush names, relative to
 ; the palette corner, with the pad block (command strip + pads) left of the palette (Horizontal) or above it (Vertical).
-; categories / groups: from MiniCategoryGroups. cats: Map category -> {labelW, logoFile, style: {text, background, foreground}}.
+; categories / groups: from PadCategoryGroups. cats: Map category -> {labelW, logoFile, style: {text, background, foreground}}.
 ; sizes: {ui (UiMini()), layout, maxWidth, monH, logoW, logoH, logoGap, rowStep, padBlockW, padBlockH}.
 ; Returns {tilePositions, labelPositions, namePositions, paletteW, paletteH, padShiftX}.
 MiniLayoutPositions(categories, groups, cats, sizes)

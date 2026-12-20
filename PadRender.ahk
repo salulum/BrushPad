@@ -2,11 +2,11 @@
 ; PadRender.ahk  -  GDI+ rendering of the water/opacity pads (Big and Mini)
 ; Included by the main script (#Include). Do not run it on its own.
 ;   - GDI+ start/stop, SVG "DropLevel" relief (img\DropLevel.svg)
-;   - pad surface lifecycle (CreateBigStickySurface / DestroyBigStickySurface)
+;   - pad surface lifecycle (CreatePadSurface / DestroyPadSurface)
 ;   - pad drawing (RenderPadSurfaceGdip) and the Big / Mini wrappers
 ;   - pad shape (CoinsArrondisA.svg): rounded outline, 1 px light outline and drop shadow
 ; No UIA / Rebelle access here: only drawing.
-; Shared globals read from the main script: BigStickyBandCount, StickyColors,
+; Shared globals read from the main script: PadBandCount, StickyColors,
 ;   GlobalColorBase, StickyGlobalTileKey, MiniPadRenderCache, MiniPadLastRender.
 ; Helpers called from the main script: NormalizeStickyHexColor, GetStickyBackground.
 ; =====================================================================
@@ -769,7 +769,7 @@ FillDropLevelSvg(graphics, paths, hex, size, x, width)
 
 RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
-    global BigStickyBandCount, PadContourColor, PadShapePixelOffset, PadDrawHighlight
+    global PadBandCount, PadContourColor, PadShapePixelOffset, PadDrawHighlight
 
     EnsurePadGdipStarted()
     tint := NormalizeStickyHexColor(tint)
@@ -790,7 +790,7 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
     win := surface.win
     border := 1
     inner := size - 2 * border
-    if (inner < 1 || BigStickyBandCount < 1)
+    if (inner < 1 || PadBandCount < 1)
         throw Error("Invalid pad dimensions or opacity-band count.")
     paths := GetDropLevelSvgPaths(size)
     axis := GetPadShapeAxis(size)
@@ -842,15 +842,15 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
         EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateSolidFill", "UInt", 0
             , "Ptr*", &brush, "UInt"), "create reusable band brush")
         try {
-            Loop BigStickyBandCount {
+            Loop PadBandCount {
                 band := A_Index - 1
-                bandTop := (band * inner + BigStickyBandCount - 1) // BigStickyBandCount
-                bandBottom := ((band + 1) * inner + BigStickyBandCount - 1) // BigStickyBandCount
+                bandTop := (band * inner + PadBandCount - 1) // PadBandCount
+                bandBottom := ((band + 1) * inner + PadBandCount - 1) // PadBandCount
                 y := border + bandTop
                 height := bandBottom - bandTop
                 if (height <= 0)
                     continue
-                alpha := Round((band + 1) * 255 / BigStickyBandCount)
+                alpha := Round((band + 1) * 255 / PadBandCount)
 
                 DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", PadColorWithAlpha(tint, alpha))
                 if (newTint = "") {
@@ -922,7 +922,7 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
 ; ---- Big / Mini pad surface: lifecycle -------------------------------------------------------
 ; A surface = one layered window + its 32-bit alpha bitmap (DIB section) + memory DC.
 ; Create builds it (and renders it once), Destroy releases every handle.
-CreateBigStickySurface(key, tint, x, y, size)
+CreatePadSurface(key, tint, x, y, size)
 {
     ; x, y, size describe the PAD. Its window is larger by `margin` pixels on every side (room for
     ; the drop shadow, see PadRender.ahk): surface.x / surface.y / surface.size stay those of the
@@ -951,14 +951,14 @@ CreateBigStickySurface(key, tint, x, y, size)
     oldBitmap := DllCall("gdi32\SelectObject", "Ptr", dc, "Ptr", bitmap, "Ptr")
     surface := {key: key, tint: "", gui: g, hwnd: g.Hwnd, dc: dc, bitmap: bitmap
         , oldBitmap: oldBitmap, bits: bits, x: x, y: y, size: size, margin: margin, win: win}
-    if !RenderBigStickySurface(surface, tint) {
-        DestroyBigStickySurface(surface)
+    if !RenderPadSurface(surface, tint) {
+        DestroyPadSurface(surface)
         throw Error("Could not render Big Sticky alpha bitmap.")
     }
     return surface
 }
 
-DestroyBigStickySurface(surface)
+DestroyPadSurface(surface)
 {
     try surface.gui.Hide()
     try surface.gui.Destroy()
@@ -969,7 +969,7 @@ DestroyBigStickySurface(surface)
     try DllCall("gdi32\DeleteDC", "Ptr", surface.dc)
 }
 
-RenderBigStickySurface(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
+RenderPadSurface(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
     tint := NormalizeStickyHexColor(tint)
     newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
@@ -1212,7 +1212,7 @@ ParseSvgPathOps(d)
 }
 
 ; Layered window + 32-bit alpha bitmap of w x h pixels, hidden. Same recipe as the pads;
-; DestroyBigStickySurface() releases it. The normal strip (and the alternative one, when its file
+; DestroyPadSurface() releases it. The normal strip (and the alternative one, when its file
 ; exists and is usable) are rendered once into plain memory buffers; the window bitmap is composed
 ; from them. surface.altError holds the reason when the alternative file had to be ignored.
 CreateCmdStripSurface(x, y, w, h)
@@ -1268,7 +1268,7 @@ CreateCmdStripSurface(x, y, w, h)
         }
         ComposeCmdStripSurface(surface, [false, false, false, false])
     } catch as err {
-        DestroyBigStickySurface(surface)
+        DestroyPadSurface(surface)
         throw err
     }
     return surface

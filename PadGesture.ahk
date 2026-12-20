@@ -14,7 +14,7 @@
 ;   selected        : the pad is in use: the active Sticky, or the Global that is last and selected
 ;                     (a Global that is not the last one counts as not selected)
 ;   onOrdinal       : the press is on the number / G square of the pad
-;   influenceTarget : the pad can take an influence drag (IsBigStickyInfluenceTarget)
+;   influenceTarget : the pad can take an influence drag (IsPadInfluenceTarget)
 ;   hasPad          : the tile has a pad (a Sticky origin, or a Global)
 ;   onDotPipette    : on the dot, as the pipette sees it (pipette takes color + water + opacity)
 ;   onDotInfluence  : on the dot, as the influence sees it (Shift on the dot = axis lock, no influence)
@@ -27,7 +27,7 @@
 ;   "livePipette"  pipette of the live color
 ;   "movePalette"  Ctrl + drag moves the Mini palette
 ;   "moveBig"      Ctrl + drag moves the Big block
-;   "command"      command strip (its zone is decided by GetBigStickyCommandAction)
+;   "command"      command strip (its zone is decided by GetCommandStripAction)
 ;   "edit"         Shift + click on the number of the pad in use = edit (on release)
 ;   "influence"    influence drag
 ;   "delete"       Ctrl + Alt + click = delete (on release)
@@ -74,13 +74,13 @@ PadPressAction(press)
             return "select"
 
         case "pad", "label", "strip":
-            return PadPressActionBig(press, surface, alt, ctrl, shift)
+            return PadPressActionSurface(press, surface, alt, ctrl, shift)
     }
     return "none"
 }
 
 ; Pads, labels and command strip (Big, and the Mini pads served by the Big gestures)
-PadPressActionBig(press, surface, alt, ctrl, shift)
+PadPressActionSurface(press, surface, alt, ctrl, shift)
 {
     if (ctrl && !alt)                                        ; Ctrl + Alt = delete, below
         return PadPressField(press, "mode") = "Mini" ? "movePalette" : "moveBig"
@@ -89,8 +89,14 @@ PadPressActionBig(press, surface, alt, ctrl, shift)
 
     isPad := (surface = "pad")
     selected := PadPressField(press, "selected")
-    if (shift && !isPad && PadPressField(press, "onOrdinal") && selected)
-        return "edit"
+    ; Shift + number: edit on the pad in use; nothing on another pad (a recall with Shift held
+    ; would multi-select in Rebelle's Favorites)
+    if (shift && !isPad && PadPressField(press, "onOrdinal")) {
+        if (selected)
+            return "edit"
+        if (!alt)                                            ; Alt (pipette / delete) is kept below
+            return "none"
+    }
     if (shift && isPad && !PadPressField(press, "onDotInfluence") && PadPressField(press, "influenceTarget")
         && (!PadPressField(press, "isGlobal") || selected))
         return "influence"

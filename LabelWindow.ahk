@@ -19,7 +19,7 @@ global BadgeHeight := 18                ; px at 100 %
 global BadgeTextWidth := 28             ; px at 100 %: the text is centered in this left part of the badge
 global BadgeColorNormal := {bg: "E8E8E8", fg: "303030"}     ; not selected
 global BadgeColorSelected := {bg: "303030", fg: "FFFFFF"}   ; active Sticky, selected Global
-global BadgeColorLast := {bg: "7D7D7D", fg: "FFFFFF"}       ; last Global, not selected
+global BadgeColorLast := {bg: "a8a8a8", fg: "FFFFFF"}       ; last Global or Sticky, not selected
 global LabelPaintState := Map()         ; hwnd -> what the window shows (to skip a useless redraw)
 global LabelPosState := Map()           ; hwnd -> last position given (to skip a useless move)
 

@@ -150,13 +150,20 @@ PadCanvasTouch(state, paintedColor)
     return next
 }
 
-; New state of a pad whose live takes the live of another pad (anodyne brush with Sticky color spread on:
-; the marked Global takes the live of the last Sticky). A source without live leaves the target as it is.
+; New state of a pad whose live takes the dot color of another pad, and whose live zone becomes the target
+; (anodyne brush with Sticky color spread on: the marked Global takes the color shown by the last Sticky's
+; dot, the color Rebelle still has; the user did not pick a zone of that Global, so its live is the target).
+; A source without a valid color leaves the target as it is.
 PadTakeLive(target, source)
 {
     next := PadStateCopy(target)
-    if (source.HasOwnProp("live") && PadIsHexColor(source.live))
-        next.live := StrUpper(source.live)
+    if (!PadShowsLive(source) && !PadIsHexColor(source.origin))
+        return next
+    color := PadDotColor(source, source.HasOwnProp("dot") ? source.dot : "")
+    if (!PadIsHexColor(color))
+        return next
+    next.live := color
+    next.zone := "live"
     return next
 }
 
@@ -250,4 +257,23 @@ PadSavedPercent(text, defaultValue)
 PadRebellePercent(value)
 {
     return Max(1, Min(100, Integer(value)))
+}
+
+; Colors a pad is drawn with (Mini and Big), from its stored state only (never Rebelle's live color).
+; The result is shown only when it differs from the origin or an influence exists.
+; Non-empty colors are normalized ("RRGGBB"); the origin always is.
+PadRenderColors(origin, result, influence)
+{
+    color := NormalizeStickyHexColor(origin)
+    newColor := result != "" ? NormalizeStickyHexColor(result) : ""
+    influenceColor := influence != "" ? NormalizeStickyHexColor(influence) : ""
+    if (newColor != "" && newColor = color && influenceColor = "")
+        newColor := ""
+    return {color: color, newColor: newColor, influenceColor: influenceColor}
+}
+
+; State of a pad badge (Sticky or Global, Mini and Big): 1 = selected, 2 = last one but not selected (grey), 0 = other.
+PadBadgeState(isSelected, isLast)
+{
+    return isSelected ? 1 : (isLast ? 2 : 0)
 }

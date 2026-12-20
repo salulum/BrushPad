@@ -186,7 +186,7 @@ CreateDotGui(pColor, aColor, updateLiveState := true)
     global MiniPadLastDotColor, MiniPadLastDotAppliedColor
     static liveDots := []          ; every window this function built and still owns
 
-    ; Atomic: building a Gui lets other timers run (TrackBigStickyGesture, SyncDotColor,
+    ; Atomic: building a Gui lets other timers run (TrackPadGesture, SyncDotColor,
     ; MoveDotToPad all end up here). A second call used to see DotGui empty, build another
     ; window, and the first call then overwrote DotGui: the second dot was orphaned for good.
     wasCritical := A_IsCritical
