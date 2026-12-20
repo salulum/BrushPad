@@ -18,22 +18,22 @@
 ;            RefreshCurrentBrush, IsBrushCacheFresh, ForceBrushCheck, GetCachedBrush, IsBrushKnown,
 ;            IsOriginalBrush, IsFavoriteCopyBrush, IsBrushNameReliable, BrushWithIdentity,
 ;            CacheRecalledStickyBrush, GetBrushPanelHwnd
-;   Favorites  CleanStickyFavoritesCore
-;   Color   TryReadCurrentHex, ReadHexColorFast, WriteHexColor, EnsureHexElement, HasHexField
+;   Favorites  CleanStickyFavoritesCore, GetFavoritesGroupName, SetFavoriteNameLookup
+;   Color   TryReadCurrentHex, ReadHexColorFast, GetLastHexColor, WriteHexColor, EnsureHexElement, HasHexField
 ;   Water / opacity  ReadWater, ReadOpacity, ReadBrushOpacityFresh, TryReadBrushValues,
 ;            WriteBrushValues, SetPropsElementsForCategory, EnsurePropsElements,
 ;            PropsElementsMissing, HasOpacityField
+;   Tool     GetLastToolId, GetLastToolCategory
 ;   Canvas and panels  IsPointOnRebelleCanvas, IsPointInPaintModesPanel, GetColorDragTarget,
 ;            RefreshUiAState
 ; Every other function is internal. Moved here without any change of code. What this file still takes from the main script:
-;   Utility functions left in BrushPad.ahk on purpose (generic, not Rebelle-specific):
-;     ShowOSD (message on screen), NormalizeBrushName (text), SafeMapDelete (Map helper),
-;     IsPhysicalLButtonDown (mouse state).
-;   Sticky model lookup (the only call into the Sticky data, kept on purpose: deep inside the brush
-;     read, see step 6 of the plan): FindStickyIdentityByFavoriteName.
-;   Globals of the main script read or written here (to be turned into parameters later):
-;     FavoritesTargetGroup, LastToolId, LastFavoriteGroupList,
-;     PureColor, SyncAwaitingGesture, SyncIdleSafetyMs.
+;   Utility functions kept outside on purpose (generic, not Rebelle-specific): ShowOSD (message on
+;     screen, PadView.ahk); NormalizeBrushName (text), SafeMapDelete (Map helper),
+;     IsPhysicalLButtonDown (mouse state), all three in BrushPad.ahk; PadRebellePercent (PadModel.ahk).
+;   No call into the Sticky data: the name of a Favorites copy is mapped back to its original brush
+;     by the function the script gives once at start (SetFavoriteNameLookup).
+;   No global of the main script is read or written here. LastHexColor (HEX read last) is declared and used
+;     here only; the rest of the script reads it through GetLastHexColor.
 ;   The current brush cache (CachedBrushInfo, BrushReadFailed...) is declared and used here only.
 ;     A brush object is the host's: the rest of the script reads only key, category and name, and passes it back.
 ; =====================================================================
@@ -48,15 +48,20 @@ global PropsOpacitySuffix := ".frameToolSettings.spinboxOpacity"
 global ColorPanelId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet"
 global MixingPaletteCanvasId := "MainWindow.DockPaleteMixer.PanelColorMixingPalette.ImageWidget"
 global ColorHexId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet.color_panel_splitter.widget.widget_color_sliders.frameSliders.frameHEX.lineEditHEX"
+global FavoritesTargetGroup := "Sticky"  ; the Favorites group of the Sticky brushes (GetFavoritesGroupName)
+global FavoriteNameLookup := ""          ; Favorites copy name -> original brush name, given by the script (SetFavoriteNameLookup)
+global LastToolId := ""                  ; tool id read last (GetLastToolId, GetLastToolCategory)
 global WaterEl := ""
 global OpacityEl := ""
 global HexEl := ""
+global LastHexColor := "808080"          ; HEX color read last in Rebelle (GetLastHexColor)
 global LastWaterValue := 50
 global LastOpacityValue := 100
 global StickyItemCache := Map()
 global StickyFavoritesCacheDirty := false
 global StickyCacheWindowSig := ""
 global StickyListCache := ""
+global LastFavoriteGroupList := ""
 global StickyCategoryPanelCache := ""
 global StickyGroupHeaderCache := ""
 global FavoriteTabCache := ""
@@ -66,6 +71,7 @@ global PropsElCache := Map()
 global CategorySwitched := false
 global BrushListPanelCache := Map()      ; panel AutomationId -> UIA element (periodic brush read only)
 global BrushListPanelMissTick := Map()   ; panel AutomationId -> tick when it was found absent
+global BrushPanelMissMs := 3000          ; a panel found absent is not searched again for this long (no physical input)
 global BrushFramesContainer := ""        ; parent of the brush category frames (see GetBrushFramesContainer)
 global BrushFramesContainerMissTick := 0 ; when it was last searched and not found
 global PropsPanelCache := ""             ; Properties container (PropsPanelId), see GetPropsPanel
@@ -81,6 +87,21 @@ global LastBrushSearch := 0              ; last search through every Rebelle win
 ; =====================================================================
 ; Favorites panel: groups, tabs, brush items, delete
 ; =====================================================================
+
+; Given by the script at start: fn(category, favoriteName) -> original brush name of that Favorites copy,
+; "" when unknown (ResolveSelectedBrushName). The host never reads the script's data itself.
+SetFavoriteNameLookup(fn)
+{
+    global FavoriteNameLookup
+    FavoriteNameLookup := fn
+}
+
+; Name of the Favorites group that holds the Sticky brushes (for messages)
+GetFavoritesGroupName()
+{
+    global FavoritesTargetGroup
+    return FavoritesTargetGroup
+}
 
 ; Makes sure the brush is in Favorites (group 'Sticky').
 ; Returns {status, name, detail}, status = "exists" | "added" | "nogroup" | "unseen"
@@ -764,9 +785,12 @@ GetBrushPanelHwnd(navHwnd)
         ? CachedBrushPanelHwnd : navHwnd
 }
 
-; After a Sticky recall: its Favorites copy is the current brush (cached in the brush panel window)
+; After a Sticky recall: its Favorites copy is the current brush (cached in the brush panel window),
+; and Favorites is the list that holds the selection (ResolveSelectedBrushName)
 CacheRecalledStickyBrush(category, name, key, navHwnd)
 {
+    global BrushListLastSource
+    BrushListLastSource := "favorite"
     CacheCurrentBrush({category: category, name: name, key: key, hwnd: GetBrushPanelHwnd(navHwnd)
         , nameSource: "favorite"}, navHwnd, true)
 }
@@ -1217,11 +1241,9 @@ IsTextFieldFocused()
 PanelInteractionRefresh()
 {
     global WaterEl, OpacityEl, LastToolId
-    global SyncAwaitingGesture
     WaterEl := ""
     OpacityEl := ""
     LastToolId := ""
-    SyncAwaitingGesture := false
 
     hwnd := GetNavWindowHwnd()
     if (hwnd)
@@ -1453,10 +1475,10 @@ GetBrushListPanel(panelId, periodic, hwnd := 0, knownRoot := "")
 
 ; Same result as FindBrushCategoryPanel, for the periodic brush read only. A found panel is reused
 ; while its UIA element is alive (no search of the whole tree each read); a panel found absent is
-; remembered until the next physical input or SyncIdleSafetyMs. Other code keeps the plain search.
+; remembered until the next physical input or BrushPanelMissMs. Other code keeps the plain search.
 FindBrushListPanelCached(panelId)
 {
-    global BrushListPanelCache, BrushListPanelMissTick, SyncIdleSafetyMs
+    global BrushListPanelCache, BrushListPanelMissTick, BrushPanelMissMs
 
     if (BrushListPanelCache.Has(panelId)) {
         panel := BrushListPanelCache[panelId]
@@ -1469,7 +1491,7 @@ FindBrushListPanelCached(panelId)
     }
     if (BrushListPanelMissTick.Has(panelId)) {
         missAge := A_TickCount - BrushListPanelMissTick[panelId]
-        if (missAge < SyncIdleSafetyMs && A_TimeIdlePhysical >= missAge)
+        if (missAge < BrushPanelMissMs && A_TimeIdlePhysical >= missAge)
             return ""
         BrushListPanelMissTick.Delete(panelId)
     }
@@ -1792,11 +1814,18 @@ WriteBrushValues(water, opacity, refresh := true, silent := false)
     return ok
 }
 
+; The HEX color read last in Rebelle, without reading it again (set by ReadHexColorFast / TryReadCurrentHex)
+GetLastHexColor()
+{
+    global LastHexColor
+    return LastHexColor
+}
+
 ReadHexColorFast()
 {
-    global HexEl, PureColor
+    global HexEl, LastHexColor
     if (!HexEl)
-        return PureColor
+        return LastHexColor
 
     val := ""
     try val := HexEl.Value
@@ -1804,19 +1833,19 @@ ReadHexColorFast()
         try val := HexEl.Name
         catch {
             HexEl := ""
-            return PureColor
+            return LastHexColor
         }
     }
 
     if (val && RegExMatch(val, "i)#?([0-9a-f]{6})\b", &m))
-        PureColor := m[1]
+        LastHexColor := m[1]
 
-    return PureColor
+    return LastHexColor
 }
 
 TryReadCurrentHex(&color)
 {
-    global HexEl, PureColor
+    global HexEl, LastHexColor
 
     color := ""
     EnsureHexElement()
@@ -1837,7 +1866,7 @@ TryReadCurrentHex(&color)
         return false
 
     color := StrUpper(match[1])
-    PureColor := color
+    LastHexColor := color
     return true
 }
 
@@ -2422,7 +2451,7 @@ GetFullBrushName(info)
 ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hwnd := 0, knownRoot := ""
     , &favoritesState := -1)
 {
-    global BrushListPrevL, BrushListPrevF, BrushListLastSource
+    global BrushListPrevL, BrushListPrevF, BrushListLastSource, FavoriteNameLookup
 
     source := ""
     favoriteName := ""
@@ -2468,8 +2497,9 @@ ResolveSelectedBrushName(category, &source, &favoriteName, periodic := false, hw
     if (pick = "list")
         return lname
     favoriteName := fname
-    stored := FindStickyIdentityByFavoriteName(category, fname)
-    return IsObject(stored) ? stored.name : fname
+    ; A Favorites copy may have been renamed by Rebelle: the script maps it back to its original brush name
+    originalName := IsObject(FavoriteNameLookup) ? FavoriteNameLookup.Call(category, fname) : ""
+    return originalName != "" ? originalName : fname
 }
 
 ; Learns which brush categories have no Water field. A category is marked "no water" only
@@ -2506,11 +2536,25 @@ CategoryHasNoWater(category)
 
 CurrentToolHasNoWater()
 {
+    category := GetLastToolCategory()
+    return category != "" && CategoryHasNoWater(category)
+}
+
+; The tool id read last (Properties panel), without reading Rebelle again ("" = unknown)
+GetLastToolId()
+{
+    global LastToolId
+    return LastToolId
+}
+
+; The brush category of the tool read last, taken from its tool id ("" = unknown)
+GetLastToolCategory()
+{
     global LastToolId
 
     if (RegExMatch(LastToolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &m))
-        return CategoryHasNoWater(m[1])
-    return false
+        return m[1]
+    return ""
 }
 
 ; The Properties container (PropsPanelId) of the window panelHwnd. It keeps its name and survives tool

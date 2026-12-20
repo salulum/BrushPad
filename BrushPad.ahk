@@ -156,7 +156,6 @@ global PadBandCount := 10
 ; =====================================
 ; GLOBAL VARIABLES
 ; =====================================
-global LastToolId := ""
 
 global DotGui := ""
 global XYColorSquareGui := ""
@@ -164,7 +163,6 @@ global XYColorSquareColor := ""
 global XYColorSquareOpacity := -1
 global XYColorSquareVisible := false
 global XYColorSquareRect := ""
-global PureColor := "808080"
 global AppliedColor := "808080"
 
 global LastDotX := 0
@@ -188,11 +186,6 @@ global ColorDragStartX := 0
 global ColorDragStartY := 0
 global ColorDragMoved := false
 global ColorDragSawButtonDown := false
-global SyncAwaitingGesture := false
-global SyncExpectedWater := 0
-global SyncExpectedOpacity := 0
-global SyncExpectedToolId := ""
-global IgnorePanelRefreshUntil := 0
 global StickyColors := Map()
 global StickyBrushInfo := Map()
 global StickyBrushValues := Map()
@@ -339,20 +332,19 @@ global LastDotSyncKey := ""
 global StickyPresetsDirty := false
 global StickyIniWritten := Map()
 global LastCmdBrushKnown := ""            ; last "brush known" state the command strip was refreshed for
-global LastFavoriteGroupList := ""
 global RecallDepth := 0
 global RecallSerial := 0
 global GlobalTileSelected := false
 global SyncIdleSafetyMs := 3000   ; no physical input: SyncDotColor still reads at least this often
 global PadColorSample := {key: "", hex: ""}   ; last Rebelle color seen for the pad in use (see ReadPadColorChange)
-global FavoritesTargetGroup := "Sticky"
 
+SetFavoriteNameLookup(StickyBrushNameForFavorite)   ; host: Favorites copy name -> Sticky's original brush name
 LoadStickyPresets()
 LoadStickyAllowedCategories()
 OnExit((*) => FlushStickyPresets())   ; write pending presets on exit/reload
 
 ; Initialize color dot
-CreateDotGui(PureColor, AppliedColor)
+CreateDotGui(GetLastHexColor(), AppliedColor)
 OnMessage(0x0201, StickyTileMouseDown)
 OnMessage(0x0202, StickyTileMouseUp)
 OnMessage(0x0203, StickyTileMouseDoubleClick)
@@ -419,7 +411,7 @@ RunStickyAction(action, pre := "")
 
 SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false)
 {
-    global StickyBrushInfo, FavoritesTargetGroup, ActiveStickyKey, GlobalTileSelected
+    global StickyBrushInfo, ActiveStickyKey, GlobalTileSelected
 
     displayName := brush.name
     if (isUpdate && (stickyId = "" || !StickyBrushInfo.Has(stickyId))) {
@@ -494,12 +486,12 @@ SaveStickyBrushAction(brush, color, stickyId := "", isUpdate := false)
                 groupName := res.group
                 favoriteSelectionRequired := true
             } else if (res.status = "nogroup") {
-                ShowOSD("Sticky not saved: create the '" . FavoritesTargetGroup
+                ShowOSD("Sticky not saved: create the '" . GetFavoritesGroupName()
                     . "' group in Favorites first.", 3500)
                 return false
             } else {
                 ShowOSD("Sticky not saved: the brush could not be confirmed in Favorites > "
-                    . FavoritesTargetGroup . ".", 3500)
+                    . GetFavoritesGroupName() . ".", 3500)
                 return false
             }
         }
@@ -1452,10 +1444,10 @@ RecallStickyBrush(key, hwnd, forceBrushSelect := false, colorOverride := "")
 {
     global StickyBrushInfo, ActiveStickyKey
     global StickySequenceActive, ReturnGlobalColor, ActiveStickyByBrush
-    global LastObservedBrushKey, SyncAwaitingGesture
+    global LastObservedBrushKey
     global SpreadExitColor, StickyPaletteSelectionKey, StickyPaletteSelectionColor
     global MiniPadTintColor
-    global RecallDepth, RecallSerial, GlobalTileSelected, StickyDisplayMode, BrushListLastSource, LastRecallTick
+    global RecallDepth, RecallSerial, GlobalTileSelected, StickyDisplayMode, LastRecallTick
     global StickyGlobalTileKey
 
     if (!StickyBrushInfo.Has(key)) {
@@ -1551,12 +1543,10 @@ RecallStickyBrush(key, hwnd, forceBrushSelect := false, colorOverride := "")
         Critical "On"
         ActiveStickyKey := key
         ClearLeftSticky()
-        BrushListLastSource := "favorite"
         LastRecallTick := A_TickCount
         SetLastStickyKey(key)
         MiniPadTintColor := GetStickyPaletteDotColor(key)
         ActiveStickyByBrush[brushKey] := key
-        SyncAwaitingGesture := false
         CacheRecalledStickyBrush(info.category, info.name, brushKey, hwnd)
         LastObservedBrushKey := brushKey
         Critical "Off"
@@ -3291,11 +3281,6 @@ TrackPadHover()
 
 ~LButton Up::
 {
-    global SyncAwaitingGesture, IgnorePanelRefreshUntil
-
-    if (SyncAwaitingGesture && A_TickCount < IgnorePanelRefreshUntil)
-        return
-
     SetTimer PanelInteractionRefresh, -100
 }
 
@@ -4034,10 +4019,7 @@ SendColorToRebelle(color, what)
 ; Color only (the Sticky's water / opacity are written when it is recalled or its dot is moved).
 ApplyStickyColor(brush, color)
 {
-    global PureColor
-
     if (TryReadCurrentHex(&currentColor) && currentColor = color) {
-        PureColor := color
         NoteRebelleColorWritten(color)
         return true
     }
@@ -4047,7 +4029,7 @@ ApplyStickyColor(brush, color)
 ; The Global chosen on purpose (its tile, edit, influence): color, then water / opacity of the Global in use.
 ApplyGlobalColor(color)
 {
-    global PureColor, StickyGlobalTileKey
+    global StickyGlobalTileKey
 
     if (!RegExMatch(color, "i)^[0-9a-f]{6}$")) {
         ShowOSD("Global color is unavailable.", 2500)
@@ -4055,7 +4037,6 @@ ApplyGlobalColor(color)
     }
     if (!SendColorToRebelle(color, "Global color"))
         return false
-    PureColor := color
     EnsurePropsElements()
     values := GetPadValues(StickyGlobalTileKey)         ; water / opacity of the Global in use
     WriteBrushValues(values.water, values.opacity, false)
@@ -4109,8 +4090,9 @@ SyncPadColorFromRebelle(brush, hex)
     return SetPadPaletteResult(padKey, hex, true, true)
 }
 
-; Maps the name of the selected Favorites item back to the brush identity stored with its Sticky.
-FindStickyIdentityByFavoriteName(category, favoriteName)
+; Maps the name of the selected Favorites item back to the original brush name stored with its Sticky
+; ("" = no Sticky has this copy). Given to the host at start (SetFavoriteNameLookup).
+StickyBrushNameForFavorite(category, favoriteName)
 {
     global StickyBrushInfo
 
@@ -4122,7 +4104,7 @@ FindStickyIdentityByFavoriteName(category, favoriteName)
             || !info.HasOwnProp("category") || StrLower(info.category) != StrLower(category))
             continue
         if (NormalizeBrushName(info.fullName) = wanted)
-            return info
+            return info.name
     }
     return ""
 }
@@ -4134,8 +4116,7 @@ FindStickyIdentityByFavoriteName(category, favoriteName)
 SyncDotColor()
 {
     static lastPropsRefresh := 0, lastSyncTick := 0, lastSyncSerial := -1, lastSeenSticky := ""
-    global SyncIdleSafetyMs, SyncAwaitingGesture
-    global SyncExpectedWater, SyncExpectedOpacity, SyncExpectedToolId, LastToolId
+    global SyncIdleSafetyMs
     global RecallDepth, RecallSerial
     global LastStickyKey, MiniPadTintColor
     global LiveZoneEnabled, LastCmdBrushKnown
@@ -4154,7 +4135,7 @@ SyncDotColor()
     ; reads. Any pending state, a recall, or SyncIdleSafetyMs elapsed forces a read.
     sinceSync := A_TickCount - lastSyncTick
     if (lastSyncTick && HasHexField() && IsBrushCacheFresh(hwnd)
-        && !SyncAwaitingGesture && RecallSerial = lastSyncSerial && !PropsElementsMissing()
+        && RecallSerial = lastSyncSerial && !PropsElementsMissing()
         && sinceSync < SyncIdleSafetyMs && A_TimeIdlePhysical >= sinceSync)
         return
     lastSyncTick := A_TickCount
@@ -4168,27 +4149,10 @@ SyncDotColor()
         lastPropsRefresh := A_TickCount
     }
 
-    if (SyncAwaitingGesture) {
-        if (LastToolId != SyncExpectedToolId) {
-            SyncAwaitingGesture := false
-        } else if (SyncExpectedWater < 0 || SyncExpectedOpacity < 0) {
-            return
-        } else {
-            if (!TryReadBrushValues(&currentWater, &currentOpacity))
-                return
-            if (currentWater = "")
-                currentWater := SyncExpectedWater   ; no Water field
-            if (currentWater = SyncExpectedWater && currentOpacity = SyncExpectedOpacity)
-                SyncAwaitingGesture := false
-            else
-                return
-        }
-    }
-
     ; A sticky recall can interrupt this tick (UIA calls are slow). If one ran meanwhile,
     ; the brush/hex values read here are stale: drop this tick instead of acting on them.
     startSerial := RecallSerial
-    previousToolId := LastToolId
+    previousToolId := GetLastToolId()
     brush := RefreshCurrentBrush(hwnd)      ; host: its own pace; Alt held = not read again (rule 11)
     ; The command strip only needs to know whether a brush is known: refresh it when that changes.
     cmdBrushKnown := IsBrushKnown()
@@ -4196,7 +4160,7 @@ SyncDotColor()
         LastCmdBrushKnown := cmdBrushKnown
         RefreshStickyCmdStrips()
     }
-    if (PropsElementsMissing() && (LastToolId != previousToolId || A_TickCount - lastPropsRefresh >= 1000)) {
+    if (PropsElementsMissing() && (GetLastToolId() != previousToolId || A_TickCount - lastPropsRefresh >= 1000)) {
         EnsurePropsElements()
         lastPropsRefresh := A_TickCount
     }
@@ -4436,7 +4400,7 @@ StartPipette(color, water := 0, opacity := -1)
 PipetteToSelected(color, water := 0, opacity := -1)
 {
     global ActiveStickyKey, StickyGlobalTileKey, GlobalTileSelected
-    global RecallDepth, RecallSerial, LastToolId
+    global RecallDepth, RecallSerial
 
     color := StrUpper(NormalizeStickyHexColor(color))
     if (!RegExMatch(color, "i)^[0-9a-f]{6}$") || RecallDepth > 0 || IsPadInfluenceActive())
@@ -4465,8 +4429,8 @@ PipetteToSelected(color, water := 0, opacity := -1)
 			; bind the fields of THIS tool first (as the sticky drag does), then write; water 0 = not written
             ; category from the brush, else from the current tool id (anodyne brush: no brush info)
             cat := IsObject(brush) ? brush.category : ""
-            if (cat = "" && RegExMatch(LastToolId, "PanelControls(?:Combined|Horizontal|Vertical)_(.+)$", &m))
-                cat := m[1]
+            if (cat = "")
+                cat := GetLastToolCategory()
             if (cat != "")
                 SetPropsElementsForCategory(cat)
             if (!WriteBrushValues(water, opacity, cat = ""))

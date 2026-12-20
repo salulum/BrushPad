@@ -6,7 +6,7 @@
 ; the 1 px outline and the shadow helpers). Its shape and shadow room come from PastilleArrondis.svg
 ; (same conventions as CoinsArrondisA.svg: first path = outer edge of the dot, viewBox larger than
 ; the path = room for the shadow, in proportion to the dot).
-; Globals used here and declared in the main script: DotGui, PureColor,
+; Globals used here and declared in the main script: DotGui,
 ;   AppliedColor, LastDotX, LastDotY, LastDotVisible, LastDotSyncKey,
 ;   MiniPadLastDotColor, MiniPadLastDotAppliedColor.
 ; =====================================================================
@@ -182,7 +182,7 @@ DotHalf()
 CreateDotGui(pColor, aColor, updateLiveState := true)
 {
     global DotGui
-    global PureColor, AppliedColor
+    global AppliedColor
     global MiniPadLastDotColor, MiniPadLastDotAppliedColor
     static liveDots := []          ; every window this function built and still owns
 
@@ -202,7 +202,6 @@ CreateDotGui(pColor, aColor, updateLiveState := true)
     }
 
     if (updateLiveState) {
-        PureColor := pColor
         AppliedColor := aColor
         MiniPadLastDotColor := ""
         MiniPadLastDotAppliedColor := ""

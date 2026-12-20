@@ -1853,7 +1853,7 @@ OnUiScaleChange(ctrl, *)
 ApplyUiScale(percent)
 {
     global UiScalePercent, MiniPadSize, MiniPadSurface, MiniPadCmdGui, MiniPadCmdSurface
-    global MiniPadCmdRect, MiniPadRenderCache, PureColor, AppliedColor, LastDotSyncKey
+    global MiniPadCmdRect, MiniPadRenderCache, AppliedColor, LastDotSyncKey
     global BigStickyWindows, PadHwndKeys, BigStickyDots, BigStickyPositions
     global BigStickyCommandGui, BigStickyCommandHwnd, BigStickyCommandSurface
     global BigStickyLabelGui, PadLabelKeys, BigStickyLabelWindows, BigStickyLiveZones
@@ -1919,8 +1919,8 @@ ApplyUiScale(percent)
         UiSetScale(percent)
         MiniPadSize := UiPadSize()
         ApplyDotMetrics()
-        if (PureColor != "" && AppliedColor != "")
-            CreateDotGui(PureColor, AppliedColor)     ; same colors, new size
+        if (GetLastHexColor() != "" && AppliedColor != "")
+            CreateDotGui(GetLastHexColor(), AppliedColor)     ; same colors, new size
         LastDotSyncKey := ""
     } finally {
         Critical wasCritical

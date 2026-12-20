@@ -3,28 +3,19 @@
 ; Included by the main script (#Include), after SpectralMix.ahk. Do not run it on its own.
 ; Colors are "RRGGBB" strings. No Windows call, no GUI, no UIA: text and numbers in, text and
 ; numbers out, so this file can be translated as it is when the script is ported.
-; Dependencies: SpectralMixHex (SpectralMix.ahk, left untouched: MIT-licensed code) and one
-; global of the main script, PureColor (fallback of NormalizeStickyHexColor).
+; Dependency: SpectralMixHex (SpectralMix.ahk, left untouched: MIT-licensed code). No global of another file.
 ; =====================================================================
 
 global InfluenceMixModel := "Spectral"  ; "Spectral" = paint-like mix (SpectralMix.ahk); "Linear" = plain blend, to compare
 
 ; ---- Hex normalization ------------------------------------------------------------------
-; Any "#RRGGBB" / "0xRRGGBB" / "rrggbb" -> "RRGGBB"; anything else falls back to PureColor, then white.
-; TODO (port): the PureColor fallback is the only dependency on the main script. Make it a parameter
-;   (fallback := "FFFFFF", passed by the caller) so that this file becomes fully pure.
+; Any "#RRGGBB" / "0xRRGGBB" / "rrggbb" -> "RRGGBB"; anything else gives white (a safety net only:
+; stored pad colors are already valid, see ReadPadSection / PadSavedState).
 NormalizeStickyHexColor(color)
 {
-    global PureColor
-
     color := StrUpper(Trim(String(color)))
     color := RegExReplace(color, "^(#|0X)")
-    if RegExMatch(color, "^[0-9A-F]{6}$")
-        return color
-
-    fallback := StrUpper(Trim(String(PureColor)))
-    fallback := RegExReplace(fallback, "^(#|0X)")
-    return RegExMatch(fallback, "^[0-9A-F]{6}$") ? fallback : "FFFFFF"
+    return RegExMatch(color, "^[0-9A-F]{6}$") ? color : "FFFFFF"
 }
 
 ; ---- Pad background ---------------------------------------------------------------------
