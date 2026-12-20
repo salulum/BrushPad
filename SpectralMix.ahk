@@ -6,12 +6,15 @@
 ; their K/S in proportion to the quantity of each paint (weighted by luminance), then converted back to
 ; sRGB; a result outside the sRGB gamut is brought back by reducing its chroma in OKLCh.
 ;
-; This is a translation to AutoHotkey of spectral.js by Ronald van Wijnen (https://github.com/rvanwijnen/spectral.js),
-; with its data tables, under the MIT License:
+; Origin: derived from spectral.js by Ronald van Wijnen (https://github.com/rvanwijnen/spectral.js).
+;   From spectral.js: the method and its data (base reflectance curves, CIE color matching functions and
+;   conversion matrices, copied as they are); the steps of the mix rewritten in AutoHotkey.
+;   Written for BrushPad: the two-color entry SpectralMixHex, the cache of recent pairs, the AutoHotkey helpers.
 ;
 ; MIT License
 ;
-; Copyright (c) 2025 Ronald van Wijnen
+; Copyright (c) 2025 Ronald van Wijnen   (spectral.js: method and data)
+; Copyright (c) 2026 salulum             (AutoHotkey translation and BrushPad entry)
 ;
 ; Permission is hereby granted, free of charge, to any person obtaining a
 ; copy of this software and associated documentation files (the "Software"),

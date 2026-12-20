@@ -1,4 +1,23 @@
 #Requires AutoHotkey v2.0
+
+; ==============
+; README
+; add ctrl backspace in rebelle's shortcut to remove a brush preset is needed.
+; hex field in Color panel is needed.
+; ---
+; UIA.ahk (github.com/Descolada/UIA-v2, folder Lib) must sit next to this script
+; Third-party: UIA-v2 (c) 2023 Descolada, MIT License (Lib\UIA-LICENSE.txt); SpectralMix.ahk translates
+;   spectral.js (c) 2025 Ronald van Wijnen, MIT License (notice in that file).
+; requirements : AutoHotkey v2.0, rebelle 8 or 7, windows.
+; 
+; Script : brushpad.ahk 
+; Description : preset pad for rebelle.
+; Author  : salulum (coded by LLMs)
+; version : 0.5
+; License : MIT, Copyright (c) 2026 salulum
+; ==============
+
+
 ; Mini sticky tiles: clicking and dragging on a tile now moves the dot on the pad, reducing the interaction from two clicks to one.
 ; Add category logos and preserve paint influence when returning from another tool
 ; Use Ronald van Wijnen's formula for paint influence
@@ -92,19 +111,7 @@ KeyHistory 0
 ListLines 0
 
 
-; ==============
-; README
-; add ctrl backspace in rebelle's shortcut to remove a brush preset is needed.
-;
-; UIA.ahk (github.com/Descolada/UIA-v2, folder Lib) must sit next to this script
-; requirements : AutoHotkey v2.0, rebelle 8, windows.
-; 
-; Script : brushpad.ahk 
-; Description : preset pad for rebelle.
-; Author  : salulum (coded by LLMs)
-; version : 0.5
-; License : MIT, Copyright (c) 2026 salulum
-; ==============
+
 
 
 ; =====================================
@@ -141,6 +148,7 @@ global MiniPadRenderCache := Map()
 
 ; Banner preview (translucent bar shown while color/opacity change), per drag space
 global BannerOnColorPanel := true
+global AddPadHotkey := ""                ; full name of the registered add-pad hotkey ("~Space & b up"), "" = none
 global LiveZoneEnabled := false         ; tray option "Live zone": a live zone under each pad (see BrushPad_live_plan.md)
 global BannerOnMixingPalette := true
 global BannerOnWaterOpacityPad := false
@@ -234,6 +242,9 @@ global StickyDisplayMode := "Big"
 global MiniStickyLayout := "Horizontal"
 global BigStickyLayout := "Horizontal"
 global StickyModesGui := ""
+global ShortcutsGui := ""               ; tray "Shortcuts..." window (ShowShortcutsGui)
+global ShortcutsCtrls := ""
+global ShortcutCapture := ""            ; {id, hook, held, mods, first, result} while a Shortcuts field captures
 global StickyModesCtrls := ""
 global BigStickyWindows := Map()
 global PadHwndKeys := Map()
@@ -339,6 +350,9 @@ global SyncIdleSafetyMs := 3000   ; no physical input: SyncDotColor still reads 
 global PadColorSample := {key: "", hex: ""}   ; last Rebelle color seen for the pad in use (see ReadPadColorChange)
 
 SetFavoriteNameLookup(StickyBrushNameForFavorite)   ; host: Favorites copy name -> Sticky's original brush name
+SetBrushDeleteShortcut(IniRead(StickyPresetsFile, "Shortcuts", "BrushDelete", GetDefaultBrushDeleteShortcut()))
+if (!SetAddPadShortcut(IniRead(StickyPresetsFile, "Shortcuts", "AddPad", GetDefaultAddPadShortcut())))
+    SetAddPadShortcut(GetDefaultAddPadShortcut())
 LoadStickyPresets()
 LoadStickyAllowedCategories()
 OnExit((*) => FlushStickyPresets())   ; write pending presets on exit/reload
@@ -379,12 +393,6 @@ Watchdog()
 
 #HotIf
 
-#HotIf GetActiveNavWindowHwnd()
-
-~Space & b up::HandleStickyBrushShortcut()
-
-#HotIf
-
 
 NormalizeBrushName(name)
 {
@@ -393,11 +401,11 @@ NormalizeBrushName(name)
 
 HandleStickyBrushShortcut()
 {
-    ; Space + B = add, immediately. Edit = the edit button, or Shift + click on the selected pad's number.
+    ; The add-pad shortcut (Space + B by default) = add, immediately. Edit = the edit button, or Shift + click on the selected pad's number.
     RunStickyAction("stickyAdd")
 }
 
-; Single entry for every Sticky command (Mini strip, Big strip, Space+b): add / edit / delete.
+; Single entry for every Sticky command (Mini strip, Big strip, the add-pad shortcut): add / edit / delete.
 ; pre = {brush, color, tick} already read (shortcut prefetch); otherwise both are read now.
 RunStickyAction(action, pre := "")
 {
@@ -1305,11 +1313,193 @@ GetStickyCategoryShortText(label)
     return label
 }
 
+GetDefaultAddPadShortcut() => "Space & b"
+
+; Condition of the add-pad shortcut: one named function, so every SetAddPadShortcut works in the same context.
+; Rebelle in front and no text field focused (e.g. a layer name: the keys are typed there).
+IsAddPadShortcutActive(*) => GetActiveNavWindowHwnd() && !IsTextFieldFocused()
+
+; Registers the add-pad shortcut (hotkey syntax: "Space & b", "^+b"...), active in Rebelle only.
+; Two-key combination: "~" keeps the first key working in Rebelle. Modifiers + key: the key is not passed on.
+; Fires on release. False (previous shortcut kept) if AutoHotkey refuses it.
+SetAddPadShortcut(shortcut)
+{
+    global AddPadHotkey
+
+    shortcut := Trim(shortcut)
+    name := (InStr(shortcut, " & ") ? "~" : "") . shortcut . " up"
+    HotIf IsAddPadShortcutActive
+    try {
+        Hotkey(name, (*) => HandleStickyBrushShortcut(), "On")
+    } catch {
+        HotIf
+        return false
+    }
+    if (AddPadHotkey != "" && AddPadHotkey != name)
+        try Hotkey(AddPadHotkey, "Off")
+    HotIf
+    AddPadHotkey := name
+    return true
+}
+
+; The add-pad shortcut in hotkey syntax ("Space & b"), from the registered hotkey name
+GetAddPadShortcut() => RegExReplace(AddPadHotkey, "^~|\s+up$")
+
+; Shortcuts window: applies a shortcut (id = "BrushDelete" or "AddPad") and saves it in the INI.
+; Refused when the other line already uses it, or when it cannot be registered.
+ApplyShortcut(id, shortcut)
+{
+    global StickyPresetsFile
+
+    other := (id = "AddPad") ? GetBrushDeleteShortcut() : GetAddPadShortcut()
+    if (StrLower(shortcut) = StrLower(other)) {
+        ShowOSD("Already used by: " . (id = "AddPad" ? "Delete brush preset" : "Add brush / Global pad"), 3000)
+        RefreshShortcutsGui()
+        return false
+    }
+    ok := (id = "AddPad") ? SetAddPadShortcut(shortcut) : SetBrushDeleteShortcut(shortcut)
+    if (!ok) {
+        ShowOSD("Shortcut refused.", 2500)
+        RefreshShortcutsGui()
+        return false
+    }
+    IniWriteChanged(shortcut, StickyPresetsFile, "Shortcuts", id)
+    RefreshShortcutsGui()
+    if (id = "BrushDelete")
+        ShowOSD("Make sure to add the same shortcut in Rebelle's shortcuts.", 3500)
+    return true
+}
+
+; Shortcuts window: a click on a field captures the keys. Applied when the last key is released:
+; modifiers + key ("^+b") or two keys ("Space & b", not for Rebelle). Esc, the window losing
+; activation or 10 s without a result cancel (the previous value comes back).
+StartShortcutCapture(id)
+{
+    global ShortcutCapture
+
+    StopShortcutCapture()
+    ih := InputHook("L0 T10")                 ; no text, 10 s at most
+    ih.KeyOpt("{All}", "NS")                  ; every key reported and blocked (nothing reaches another window)
+    ih.OnKeyDown := ShortcutCaptureKeyDown
+    ih.OnKeyUp := ShortcutCaptureKeyUp
+    ih.OnEnd := ShortcutCaptureEnd            ; timeout
+    ShortcutCapture := {id: id, hook: ih, held: Map(), mods: "", first: "", result: ""}
+    OnMessage(0x0006, ShortcutsGuiActivate)   ; WM_ACTIVATE: the capture never outlives the window's focus
+    ShowShortcutCapturePrompt(id)
+    ih.Start()
+}
+
+; Ends a capture without applying it (safe to call when none is running)
+StopShortcutCapture()
+{
+    global ShortcutCapture
+
+    cap := ShortcutCapture
+    ShortcutCapture := ""
+    OnMessage(0x0006, ShortcutsGuiActivate, 0)
+    if (IsObject(cap))
+        try cap.hook.Stop()
+    RefreshShortcutsGui()
+}
+
+; End of a hook (timeout): only the hook of the running capture stops it, never a late one
+ShortcutCaptureEnd(ih)
+{
+    global ShortcutCapture
+
+    if (IsObject(ShortcutCapture) && ShortcutCapture.hook = ih)
+        StopShortcutCapture()
+}
+
+ShortcutsGuiActivate(wParam, lParam, msg, hwnd)
+{
+    global ShortcutsGui
+
+    if (IsObject(ShortcutsGui) && hwnd = ShortcutsGui.Hwnd && (wParam & 0xFFFF) = 0)
+        StopShortcutCapture()
+}
+
+; "^", "+", "!" for Ctrl, Shift, Alt; "#" for Win (ignored); "" for any other key
+ShortcutModifierSymbol(name)
+{
+    switch name {
+        case "LControl", "RControl", "Control": return "^"
+        case "LShift", "RShift", "Shift": return "+"
+        case "LAlt", "RAlt", "Alt": return "!"
+        case "LWin", "RWin": return "#"
+    }
+    return ""
+}
+
+ShortcutCaptureKeyDown(ih, vk, sc)
+{
+    global ShortcutCapture
+
+    cap := ShortcutCapture
+    if (!IsObject(cap))
+        return
+    name := GetKeyName(Format("vk{:x}sc{:x}", vk, sc))
+    if (name = "Escape") {
+        StopShortcutCapture()
+        return
+    }
+    if (name = "" || cap.held.Has(name))      ; auto-repeat of a held key
+        return
+    cap.held[name] := true
+    mod := ShortcutModifierSymbol(name)
+    if (mod = "#")
+        return
+    if (mod != "") {
+        if (!InStr(cap.mods, mod))
+            cap.mods .= mod
+        return
+    }
+    if (cap.result != "")
+        return
+    if (cap.mods != "") {
+        ordered := ""
+        for m in ["^", "+", "!"]
+            if (InStr(cap.mods, m))
+                ordered .= m
+        cap.result := ordered . name
+    } else if (cap.first != "")
+        cap.result := cap.first . " & " . name
+    else
+        cap.first := name
+}
+
+ShortcutCaptureKeyUp(ih, vk, sc)
+{
+    global ShortcutCapture
+
+    cap := ShortcutCapture
+    if (!IsObject(cap))
+        return
+    name := GetKeyName(Format("vk{:x}sc{:x}", vk, sc))
+    if (!cap.held.Has(name))                  ; held before the capture started
+        return
+    cap.held.Delete(name)
+    if (cap.held.Count)
+        return
+    id := cap.id, result := cap.result
+    StopShortcutCapture()
+    if (result = "") {
+        ShowOSD("Use a modifier or two keys.", 2500)
+        return
+    }
+    if (id = "BrushDelete" && InStr(result, " & ")) {
+        ShowOSD("Rebelle needs a modifier + key.", 2500)
+        return
+    }
+    ApplyShortcut(id, result)
+}
+
 InitializeTrayMenu()
 {
     global BannerPreviewMenu
 
     A_TrayMenu.Add("Sticky modes...", (*) => ShowStickyModesGui())
+    A_TrayMenu.Add("Shortcuts...", (*) => ShowShortcutsGui())
     A_TrayMenu.Add("Clean Sticky Favorites", (*) => CleanStickyFavorites())
 
     BannerPreviewMenu := Menu()
@@ -2256,9 +2446,9 @@ DeleteStickyTile(key, showMessage := true)
         if (ActiveStickyByBrush.Has(brushKey))
             ActiveStickyByBrush.Delete(brushKey)
     }
-    if (wasActive) {
-        RefreshStickyTileRow()
-    }
+    ; Always rebuilt at once (like DeleteGlobalTile): a pad left on screen without its data would
+    ; show its live zone in white until the next RefreshStickySync.
+    RefreshStickyTileRow()
     SaveStickyPresets()
     if (showMessage) {
         if IsObject(info)

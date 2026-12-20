@@ -10,7 +10,7 @@
 ; This is the layer to rewrite for another host application: the rest of the script only
 ; calls these functions (GetCurrentBrushInfo, TryReadCurrentHex, WriteHexColor, SelectStickyBrush...).
 ; ---- Interface: the only functions the rest of the script may call -------------------------
-;   Window   GetNavWindowHwnd, GetMainNavWindowHwnd, GetActiveNavWindowHwnd
+;   Window   GetNavWindowHwnd, GetMainNavWindowHwnd, GetActiveNavWindowHwnd, IsTextFieldFocused
 ;   Brush    GetCurrentBrushInfo, GetFullBrushName, GetStickyPickerCategoryLabel,
 ;            SelectStickyBrush, TrySelectStickyBrushFromCache,
 ;            EnsureBrushInFavorites, CaptureStickyBrushValues,
@@ -19,6 +19,7 @@
 ;            IsOriginalBrush, IsFavoriteCopyBrush, IsBrushNameReliable, BrushWithIdentity,
 ;            CacheRecalledStickyBrush, GetBrushPanelHwnd
 ;   Favorites  CleanStickyFavoritesCore, GetFavoritesGroupName, SetFavoriteNameLookup
+;   Shortcut  GetDefaultBrushDeleteShortcut, GetBrushDeleteShortcut, SetBrushDeleteShortcut
 ;   Color   TryReadCurrentHex, ReadHexColorFast, GetLastHexColor, WriteHexColor, EnsureHexElement, HasHexField
 ;   Water / opacity  ReadWater, ReadOpacity, ReadBrushOpacityFresh, TryReadBrushValues,
 ;            WriteBrushValues, SetPropsElementsForCategory, EnsurePropsElements,
@@ -50,6 +51,7 @@ global MixingPaletteCanvasId := "MainWindow.DockPaleteMixer.PanelColorMixingPale
 global ColorHexId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet.color_panel_splitter.widget.widget_color_sliders.frameSliders.frameHEX.lineEditHEX"
 global FavoritesTargetGroup := "Sticky"  ; the Favorites group of the Sticky brushes (GetFavoritesGroupName)
 global FavoriteNameLookup := ""          ; Favorites copy name -> original brush name, given by the script (SetFavoriteNameLookup)
+global BrushDeleteShortcut := "^Backspace"   ; Rebelle shortcut that deletes the selected brush presets (SetBrushDeleteShortcut)
 global LastToolId := ""                  ; tool id read last (GetLastToolId, GetLastToolCategory)
 global WaterEl := ""
 global OpacityEl := ""
@@ -94,6 +96,31 @@ SetFavoriteNameLookup(fn)
 {
     global FavoriteNameLookup
     FavoriteNameLookup := fn
+}
+
+; Shortcut sent to Rebelle to delete the selected brush presets. Not set in Rebelle by default:
+; the user adds it in Rebelle's shortcuts.
+GetDefaultBrushDeleteShortcut() => "^Backspace"
+GetBrushDeleteShortcut() => BrushDeleteShortcut
+
+; Hotkey syntax: modifiers (^ + !) then one key. False (shortcut unchanged) if not valid.
+SetBrushDeleteShortcut(shortcut)
+{
+    global BrushDeleteShortcut
+    if (!ParseShortcut(shortcut, &mods, &key))
+        return false
+    BrushDeleteShortcut := shortcut
+    return true
+}
+
+; Splits a shortcut in hotkey syntax ("^Backspace") into its modifiers ("^") and its key ("Backspace")
+ParseShortcut(shortcut, &mods, &key)
+{
+    mods := "", key := ""
+    if (!RegExMatch(shortcut, "^([\^+!]*)([^\^+!\s]+)$", &m) || !GetKeyVK(m[2]))
+        return false
+    mods := m[1], key := m[2]
+    return true
 }
 
 ; Name of the Favorites group that holds the Sticky brushes (for messages)
@@ -386,8 +413,48 @@ SelectFavoriteBrushByOpeningGroup(brushName)
     return ""
 }
 
+; The only place that knows the Rebelle version: true when the Rebelle window is Rebelle 7.
+; Read from the process name, kept per window. Every Rebelle 7 / 8 difference asks it, here in the host.
+IsRebelle7()
+{
+    static lastHwnd := 0, lastResult := false
+
+    hwnd := GetNavWindowHwnd()
+    if (!hwnd)
+        return lastResult
+    if (hwnd != lastHwnd) {
+        try {
+            lastResult := (WinGetProcessName("ahk_id " . hwnd) = "Rebelle 7.exe")
+            lastHwnd := hwnd
+        }
+    }
+    return lastResult
+}
+
+; Rebelle 8 shows two tabs above its Favorites list (Favorite / Recent); Rebelle 7 has none, its
+; Favorites panel always shows the Favorites groups.
+RebelleHasFavoriteTabs()
+{
+    return !IsRebelle7()
+}
+
+; Rebelle 8 deletes several selected brushes at once; Rebelle 7 allows one selected brush only.
+RebelleDeletesSeveralBrushes()
+{
+    return !IsRebelle7()
+}
+
+; Without tabs (Rebelle 7), Favorites is the displayed view as soon as its panel is shown.
+IsFavoritePanelShown()
+{
+    panel := FindBrushCategoryPanel(GetBrushCategoryPanelId("FAVORITE"))
+    return !!panel && IsUiaElementAlive(panel)
+}
+
 IsFavoriteTabSelected()
 {
+    if (!RebelleHasFavoriteTabs())
+        return IsFavoritePanelShown()
     if (!GetFavoriteTabElements(&favoriteTab, &recentTab))
         return false
 
@@ -401,6 +468,8 @@ IsFavoriteTabSelected()
 
 EnsureFavoriteTabSelected()
 {
+    if (!RebelleHasFavoriteTabs())
+        return IsFavoritePanelShown() ? 1 : false      ; no tab to switch: 1 = nothing changed
     if (!GetFavoriteTabElements(&favoriteTab, &recentTab))
         return false
 
@@ -556,7 +625,7 @@ UiaHasAncestorId(el, automationId)
     return false
 }
 
-; Last check before Ctrl+Backspace, which deletes what is selected in the list that has the keyboard focus.
+; Last check before the delete shortcut (Ctrl+Backspace by default), which deletes what is selected in the list that has the keyboard focus.
 ; Everything must point at Favorites: the brushes to delete are selected and inside the Favorites panel (never a
 ; brush of its original category), Favorites (not Recent) is the displayed view, and the keyboard focus is inside
 ; the Favorites panel. At the slightest doubt nothing is deleted.
@@ -581,7 +650,7 @@ CanSendBrushDelete(items, &reason, source := "")
         }
     }
     try {
-        if (GetFavoriteTabElements(&favoriteTab, &recentTab)
+        if (RebelleHasFavoriteTabs() && GetFavoriteTabElements(&favoriteTab, &recentTab)
             && (favoriteTab.TogglePattern.CurrentToggleState != 1
                 || recentTab.TogglePattern.CurrentToggleState != 0)) {
             reason := "Favorites is not the displayed view"
@@ -606,11 +675,15 @@ IsRebelleDeleteConfirmation(hwnd, expectedPid, expectedNames)
             return false
 
         root := UIA.ElementFromHandle(hwnd)
-        if (root.Type != 50032 || root.AutomationId != "MainWindow.MessageBox"
-            || root.ClassName != "QMessageBox")
+        ; Rebelle 7: the message box and its parts have no AutomationId, and two buttons (Yes, No).
+        rebelle7 := IsRebelle7()
+        if (root.Type != 50032 || root.ClassName != "QMessageBox"
+            || (!rebelle7 && root.AutomationId != "MainWindow.MessageBox"))
             return false
 
-        label := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_label"})
+        label := rebelle7
+            ? root.FindFirst({Type: "Text", ClassName: "QLabel"})
+            : root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_label"})
         if (!label)
             return false
 
@@ -621,6 +694,10 @@ IsRebelleDeleteConfirmation(hwnd, expectedPid, expectedNames)
             if (!InStr(message, NormalizeBrushName(brushName)))
                 return false
 
+        if (rebelle7) {
+            buttonBox := root.FindFirst({ClassName: "QDialogButtonBox"})
+            return buttonBox && buttonBox.FindAll({Type: "Button"}).Length = 2
+        }
         buttonBox := root.FindFirst({AutomationId: "MainWindow.MessageBox.qt_msgbox_buttonbox"
             , ClassName: "QDialogButtonBox"})
         return buttonBox && buttonBox.FindAll({Type: "Button"}).Length = 3
@@ -848,6 +925,12 @@ CleanStickyFavoritesCore(used, isRetry := false)
         return 0
     }
 
+    ; Rebelle 7 deletes one selected brush at a time: this pass takes the first orphan only, and
+    ; the next pass (at the end) takes the following one, each with its own confirmation.
+    orphanCount := orphans.Length
+    if (!RebelleDeletesSeveralBrushes() && orphans.Length > 1)
+        orphans := [orphans[1]]
+
     ShowOSD("Selecting " . orphans.Length . " orphan brush(es)...", 3000)
     selectedItems := []
     expectedNames := []
@@ -933,7 +1016,8 @@ CleanStickyFavoritesCore(used, isRetry := false)
         Sleep 80
     }
 
-    Send "^{Backspace}"
+    ParseShortcut(BrushDeleteShortcut, &deleteMods, &deleteKey)
+    Send deleteMods . "{" . deleteKey . "}"
     Sleep 120
     confirmationHwnd := WaitForRebelleConfirmation(mainHwnd, expectedNames, 3000)
     if (!confirmationHwnd) {
@@ -945,17 +1029,19 @@ CleanStickyFavoritesCore(used, isRetry := false)
         return -1
     }
 
-    ; The confirmation modal swallowed the key-up events of "^{Backspace}"
+    ; The confirmation modal swallowed the key-up events of the delete shortcut
     ; above, so Rebelle/Qt keeps a stale chord: pressing Ctrl alone later
-    ; reformed Ctrl+Backspace and reopened the deletion dialog. Any key
+    ; reformed the shortcut and reopened the deletion dialog. Any key
     ; event resynchronizes Qt, so purge the stuck keys, then send one
     ; complete press/release of an inert key (F24 is unused here) to force
     ; that resync while the focus is back in Rebelle's main window.
     if (WinActive("ahk_id " . mainHwnd)) {
-        Send "{Backspace up}"
+        Send "{" . deleteKey . " up}"
         Sleep 10
-        Send "{Ctrl up}"
-        Sleep 10
+        for mod in StrSplit(deleteMods) {
+            Send "{" . Map("^", "Ctrl", "+", "Shift", "!", "Alt")[mod] . " up}"
+            Sleep 10
+        }
         Send "{F24}"
         Sleep 40
     }
@@ -969,7 +1055,11 @@ CleanStickyFavoritesCore(used, isRetry := false)
     }
     InvalidateStickyItemsAfterFavoriteRemoval()
     ShowOSD(removed . " orphan brush(es) removed from Favorites > " . FavoritesTargetGroup . ".", 3000)
-    return orphans.Length - removed
+    left := orphanCount - removed
+    ; Rebelle 7: next orphan. Stops when the brush was not removed (No, or an error).
+    if (removed && left > 0 && !RebelleDeletesSeveralBrushes())
+        return CleanStickyFavoritesCore(used)
+    return left
 }
 
 ; Confirms removal with repeated fresh searches of Favorites > Sticky.

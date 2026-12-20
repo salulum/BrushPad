@@ -1779,6 +1779,142 @@ RefreshStickyModesGui()
     }
 }
 
+; Tray "Shortcuts...": the Rebelle shortcut, the user shortcuts (each with Default), and the gestures (read only)
+ShowShortcutsGui(*)
+{
+    global ShortcutsGui, ShortcutsCtrls
+
+    if (IsObject(ShortcutsGui)) {
+        try {
+            ShortcutsGui.Show()
+            return
+        }
+        ShortcutsGui := ""
+    }
+
+    g := Gui("+AlwaysOnTop +ToolWindow", "Shortcuts")
+    g.SetFont("s9")
+
+    ; ---- Rebelle shortcut ----
+    ; A field is a framed text: a click on it starts the capture (StartShortcutCapture)
+    g.Add("GroupBox", "x10 y8 w420 h96", "Rebelle shortcut")
+    g.Add("Text", "x24 y28 w396 h32"
+        , "Make sure to add this shortcut in Rebelle's shortcuts. To use another one, change it both here and in Rebelle.")
+    g.Add("Text", "x24 y72 w150", "Delete brush preset")
+    edDelete := g.Add("Text", "x180 y68 w170 h22 Border Center 0x200")
+    btDelete := g.Add("Button", "x356 y67 w64 h24", "Default")
+
+    ; ---- User shortcuts ----
+    g.Add("GroupBox", "x10 y112 w420 h56", "User shortcuts")
+    g.Add("Text", "x24 y138 w150", "Add brush / Global pad")
+    edAdd := g.Add("Text", "x180 y134 w170 h22 Border Center 0x200")
+    btAdd := g.Add("Button", "x356 y133 w64 h24", "Default")
+
+    ; ---- Information ----
+    g.Add("GroupBox", "x10 y176 w420 h300", "Information")
+    g.Add("Edit", "x24 y196 w396 h268 ReadOnly Multi VScroll", ShortcutsInfoText())
+
+    edDelete.OnEvent("Click", (*) => StartShortcutCapture("BrushDelete"))
+    edAdd.OnEvent("Click", (*) => StartShortcutCapture("AddPad"))
+    btDelete.OnEvent("Click", (*) => (StopShortcutCapture(), ApplyShortcut("BrushDelete", GetDefaultBrushDeleteShortcut())))
+    btAdd.OnEvent("Click", (*) => (StopShortcutCapture(), ApplyShortcut("AddPad", GetDefaultAddPadShortcut())))
+    g.OnEvent("Close", CloseShortcutsGui)
+    g.OnEvent("Escape", CloseShortcutsGui)
+
+    ShortcutsGui := g
+    ShortcutsCtrls := {BrushDelete: edDelete, AddPad: edAdd}
+    RefreshShortcutsGui()
+    ; Same placement as Sticky modes: centered on the monitor of Rebelle's main window
+    g.Show("Hide AutoSize")
+    g.GetPos(, , &winW, &winH)
+    GetStickyPickerMonitorArea(&left, &top, &right, &bottom)
+    winX := Max(left, Min(left + (right - left - winW) // 2, right - winW))
+    winY := Max(top, Min(top + (bottom - top - winH) // 2, bottom - winH))
+    g.Show("x" . winX . " y" . winY)
+}
+
+CloseShortcutsGui(*)
+{
+    global ShortcutsGui, ShortcutsCtrls
+
+    StopShortcutCapture()
+    if (IsObject(ShortcutsGui)) {
+        try ShortcutsGui.Destroy()
+    }
+    ShortcutsGui := ""
+    ShortcutsCtrls := ""
+}
+
+RefreshShortcutsGui()
+{
+    global ShortcutsGui, ShortcutsCtrls
+
+    if (!IsObject(ShortcutsGui) || !IsObject(ShortcutsCtrls))
+        return
+    try {
+        ShortcutsCtrls.BrushDelete.Value := ShortcutDisplayText(GetBrushDeleteShortcut())
+        ShortcutsCtrls.AddPad.Value := ShortcutDisplayText(GetAddPadShortcut())
+    }
+}
+
+; The field of a shortcut (id = "BrushDelete" or "AddPad") while it captures
+ShowShortcutCapturePrompt(id)
+{
+    global ShortcutsCtrls
+
+    if (IsObject(ShortcutsCtrls))
+        try ShortcutsCtrls.%id%.Value := "Press keys... (Esc to cancel)"
+}
+
+; Hotkey syntax -> text shown to the user: "^Backspace" -> "Ctrl + Backspace", "Space & b" -> "Space + B"
+ShortcutDisplayText(shortcut)
+{
+    if (InStr(shortcut, " & ")) {
+        parts := StrSplit(shortcut, " & ")
+        return ShortcutKeyDisplayName(Trim(parts[1])) . " + " . ShortcutKeyDisplayName(Trim(parts[2]))
+    }
+    if (!RegExMatch(shortcut, "^([\^+!#]*)(.+)$", &m))
+        return shortcut
+    text := ""
+    for mod in StrSplit(m[1])
+        text .= Map("^", "Ctrl", "+", "Shift", "!", "Alt", "#", "Win")[mod] . " + "
+    return text . ShortcutKeyDisplayName(m[2])
+}
+
+ShortcutKeyDisplayName(key) => StrUpper(SubStr(key, 1, 1)) . SubStr(key, 2)
+
+; The gestures of the pads, tiles and live zone (fixed, not editable)
+ShortcutsInfoText()
+{
+    return "
+(
+PADS (Big, and Mini pads)
+- Click: select the pad.
+- Click a zone of the pad in use: send its color.
+- Drag the dot: water / opacity. Hold Shift: one axis only.
+- Shift + drag on the pad: influence drag.
+- Shift + click the number of the pad in use: edit the pad.
+- Alt + click: pipette of the color.
+- Alt + click on the dot: pipette of color, water and opacity.
+- Ctrl + Alt + click: delete the pad.
+- Ctrl + drag: move the Big block (Mini: the palette).
+
+MINI TILES
+- Click: select. Drag on a tile: acts on its pad.
+- Alt + click: pipette of the color.
+- Ctrl + Alt + click: delete.
+- Ctrl + drag: move the palette.
+
+LIVE ZONE (tray option "Live zone")
+- Click: the live zone becomes the target.
+- Alt + click: pipette of the live color.
+- Touching the canvas targets the live zone (not with Alt: Rebelle's pipette).
+
+IN REBELLE
+- Alt + click (Rebelle's pipette) on the mixing palette or the canvas: the pad follows the picked color.
+)"
+}
+
 
 ; Picks the monitor the Sticky picker opens on : the one holding Rebelle's main
 ; window. When Rebelle is minimized there is no visible main window, so the
