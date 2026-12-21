@@ -5,7 +5,7 @@
 ; add ctrl backspace in rebelle's shortcut to remove a brush preset is needed.
 ; hex field in Color panel is needed.
 ; ---
-; UIA.ahk (github.com/Descolada/UIA-v2, folder Lib) must sit next to this script
+; UIA.ahk (github.com/Descolada/UIA-v2, folder Lib) must sit next to this script, in the Lib folder next to this script.
 ; Third-party: UIA-v2 (c) 2023 Descolada, MIT License (Lib\UIA-LICENSE.txt); SpectralMix.ahk translates
 ;   spectral.js (c) 2025 Ronald van Wijnen, MIT License (notice in that file).
 ; requirements : AutoHotkey v2.0, rebelle 8 or 7, windows.
@@ -351,6 +351,7 @@ global PadColorSample := {key: "", hex: ""}   ; last Rebelle color seen for the 
 
 SetFavoriteNameLookup(StickyBrushNameForFavorite)   ; host: Favorites copy name -> Sticky's original brush name
 SetBrushDeleteShortcut(IniRead(StickyPresetsFile, "Shortcuts", "BrushDelete", GetDefaultBrushDeleteShortcut()))
+SetFavoritesShortcut(IniRead(StickyPresetsFile, "Shortcuts", "FavoritesCategory", GetDefaultFavoritesShortcut()))
 if (!SetAddPadShortcut(IniRead(StickyPresetsFile, "Shortcuts", "AddPad", GetDefaultAddPadShortcut())))
     SetAddPadShortcut(GetDefaultAddPadShortcut())
 LoadStickyPresets()
@@ -1345,19 +1346,24 @@ SetAddPadShortcut(shortcut)
 ; The add-pad shortcut in hotkey syntax ("Space & b"), from the registered hotkey name
 GetAddPadShortcut() => RegExReplace(AddPadHotkey, "^~|\s+up$")
 
-; Shortcuts window: applies a shortcut (id = "BrushDelete" or "AddPad") and saves it in the INI.
-; Refused when the other line already uses it, or when it cannot be registered.
+; Shortcuts window: applies a shortcut (id = "BrushDelete", "FavoritesCategory" or "AddPad") and saves
+; it in the INI. Refused when another line already uses it, or when it cannot be registered.
 ApplyShortcut(id, shortcut)
 {
     global StickyPresetsFile
 
-    other := (id = "AddPad") ? GetBrushDeleteShortcut() : GetAddPadShortcut()
-    if (StrLower(shortcut) = StrLower(other)) {
-        ShowOSD("Already used by: " . (id = "AddPad" ? "Delete brush preset" : "Add brush / Global pad"), 3000)
-        RefreshShortcutsGui()
-        return false
+    for otherId, otherName in ShortcutNames() {
+        if (otherId != id && StrLower(shortcut) = StrLower(GetShortcutById(otherId))) {
+            ShowOSD("Already used by: " . otherName, 3000)
+            RefreshShortcutsGui()
+            return false
+        }
     }
-    ok := (id = "AddPad") ? SetAddPadShortcut(shortcut) : SetBrushDeleteShortcut(shortcut)
+    switch id {
+        case "AddPad": ok := SetAddPadShortcut(shortcut)
+        case "FavoritesCategory": ok := SetFavoritesShortcut(shortcut)
+        default: ok := SetBrushDeleteShortcut(shortcut)
+    }
     if (!ok) {
         ShowOSD("Shortcut refused.", 2500)
         RefreshShortcutsGui()
@@ -1367,8 +1373,26 @@ ApplyShortcut(id, shortcut)
     RefreshShortcutsGui()
     if (id = "BrushDelete")
         ShowOSD("Make sure to add the same shortcut in Rebelle's shortcuts.", 3500)
+    else if (id = "FavoritesCategory")
+        ShowOSD("Make sure Rebelle uses the same shortcut for the Favorites brushes.", 3500)
     return true
 }
+
+; The lines of the Shortcuts window: id -> name shown to the user
+ShortcutNames() => Map("BrushDelete", "Delete brush preset", "FavoritesCategory", "Favorites brushes"
+    , "AddPad", "Add brush / Global pad")
+
+GetShortcutById(id)
+{
+    switch id {
+        case "AddPad": return GetAddPadShortcut()
+        case "FavoritesCategory": return GetFavoritesShortcut()
+        default: return GetBrushDeleteShortcut()
+    }
+}
+
+; Rebelle shortcuts (sent to Rebelle) need a modifier + key; a user shortcut may be two keys.
+IsRebelleShortcutId(id) => (id = "BrushDelete" || id = "FavoritesCategory")
 
 ; Shortcuts window: a click on a field captures the keys. Applied when the last key is released:
 ; modifiers + key ("^+b") or two keys ("Space & b", not for Rebelle). Esc, the window losing
@@ -1487,7 +1511,7 @@ ShortcutCaptureKeyUp(ih, vk, sc)
         ShowOSD("Use a modifier or two keys.", 2500)
         return
     }
-    if (id = "BrushDelete" && InStr(result, " & ")) {
+    if (IsRebelleShortcutId(id) && InStr(result, " & ")) {
         ShowOSD("Rebelle needs a modifier + key.", 2500)
         return
     }

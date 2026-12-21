@@ -19,7 +19,8 @@
 ;            IsOriginalBrush, IsFavoriteCopyBrush, IsBrushNameReliable, BrushWithIdentity,
 ;            CacheRecalledStickyBrush, GetBrushPanelHwnd
 ;   Favorites  CleanStickyFavoritesCore, GetFavoritesGroupName, SetFavoriteNameLookup
-;   Shortcut  GetDefaultBrushDeleteShortcut, GetBrushDeleteShortcut, SetBrushDeleteShortcut
+;   Shortcut  GetDefaultBrushDeleteShortcut, GetBrushDeleteShortcut, SetBrushDeleteShortcut,
+;            GetDefaultFavoritesShortcut, GetFavoritesShortcut, SetFavoritesShortcut
 ;   Color   TryReadCurrentHex, ReadHexColorFast, GetLastHexColor, WriteHexColor, EnsureHexElement, HasHexField
 ;   Water / opacity  ReadWater, ReadOpacity, ReadBrushOpacityFresh, TryReadBrushValues,
 ;            WriteBrushValues, SetPropsElementsForCategory, EnsurePropsElements,
@@ -52,6 +53,7 @@ global ColorHexId := "MainWindow.DockColorAndColorSeet.PanelColorAndColorSet.col
 global FavoritesTargetGroup := "Sticky"  ; the Favorites group of the Sticky brushes (GetFavoritesGroupName)
 global FavoriteNameLookup := ""          ; Favorites copy name -> original brush name, given by the script (SetFavoriteNameLookup)
 global BrushDeleteShortcut := "^Backspace"   ; Rebelle shortcut that deletes the selected brush presets (SetBrushDeleteShortcut)
+global FavoritesShortcut := "+b"         ; Rebelle shortcut that shows the Favorites brush category (SetFavoritesShortcut)
 global LastToolId := ""                  ; tool id read last (GetLastToolId, GetLastToolCategory)
 global WaterEl := ""
 global OpacityEl := ""
@@ -110,6 +112,29 @@ SetBrushDeleteShortcut(shortcut)
     if (!ParseShortcut(shortcut, &mods, &key))
         return false
     BrushDeleteShortcut := shortcut
+    return true
+}
+
+; Shortcut sent to Rebelle to show the Favorites brush category. Set in Rebelle by default (Shift + B):
+; changed here only when the user changed it in Rebelle.
+GetDefaultFavoritesShortcut() => "+b"
+GetFavoritesShortcut() => FavoritesShortcut
+
+; Hotkey syntax: modifiers (^ + !) then one key. False (shortcut unchanged) if not valid.
+SetFavoritesShortcut(shortcut)
+{
+    global FavoritesShortcut
+    if (!ParseShortcut(shortcut, &mods, &key))
+        return false
+    FavoritesShortcut := shortcut
+    return true
+}
+
+SendFavoritesShortcut()
+{
+    if (!ParseShortcut(FavoritesShortcut, &mods, &key))
+        return false
+    Send mods . "{" . key . "}"
     return true
 }
 
@@ -2164,7 +2189,6 @@ GetActiveNavWindowHwnd()
 global CategoryHasWater := Map()           ; category -> true / false (absent = not learned yet)
 global CategoryWaterAbsentScans := Map()   ; category -> consecutive scans without water field
 global BrushListPrevL := "", BrushListPrevF := "", BrushListLastSource := "favorite"
-global CategoryShortcuts := Map("watercolor", "+w", "ink", "+i", "favorite", "+b")
 
 ; =====================================================================
 ; UIA primitives (element alive, wait, action without mouse, selected state)
@@ -2223,8 +2247,7 @@ GetStickyPickerCategoryLabel(category)
 
 ActivateFavoriteBrushCategory()
 {
-    if (!IsTextFieldFocused()) {
-        Send "+b"
+    if (!IsTextFieldFocused() && SendFavoritesShortcut()) {
         Sleep 40
         return true
     }
@@ -2269,18 +2292,17 @@ GetBrushCategoryPanelId(category)
     return "MainWindow.DockBrushes.PanelBrushPresets.frameToolSettings.FRAME_" . category
 }
 
+; Only the Favorites category has a shortcut (FavoritesShortcut); the others use their button.
 TrySwitchCategoryByShortcut(category, categoryId, &panel)
 {
-    global CategoryShortcuts
-
     panel := ""
-    label := StrLower(GetStickyPickerCategoryLabel(category))
-    if (!CategoryShortcuts.Has(label))
+    if (category != "FAVORITE")
         return false
     if (IsTextFieldFocused())
         return false
 
-    Send CategoryShortcuts[label]
+    if (!SendFavoritesShortcut())
+        return false
     start := A_TickCount
     while (A_TickCount - start < 800) {
         found := FindBrushCategoryPanel(categoryId)

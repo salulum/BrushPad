@@ -904,8 +904,8 @@ ShowPadHoverTip()
         return
     if (GetCommandStripAction(GetCommandStripLocalX(panel), my - panelY) != PadHoverAction)
         return
-    labels := Map("globalAdd", "Add Global color", "stickyAdd", "Add sticky color", "stickyEdit", "Edit sticky color"
-        , "stickyDelete", "Delete sticky color", "stickySpread", "Sticky color spread")
+    labels := Map("globalAdd", "New Global pad", "stickyAdd", "New Sticky brush pad", "stickyEdit", "Edit selected pad"
+        , "stickyDelete", "Delete selected pad", "stickySpread", "Non-Sticky gets sticky color")
     if !IsObject(PadHoverTipGui) {
         tip := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x20")
         tip.BackColor := "FFFBEA"
@@ -1797,32 +1797,38 @@ ShowShortcutsGui(*)
 
     ; ---- Rebelle shortcut ----
     ; A field is a framed text: a click on it starts the capture (StartShortcutCapture)
-    g.Add("GroupBox", "x10 y8 w420 h96", "Rebelle shortcut")
-    g.Add("Text", "x24 y28 w396 h32"
-        , "Make sure to add this shortcut in Rebelle's shortcuts. To use another one, change it both here and in Rebelle.")
-    g.Add("Text", "x24 y72 w150", "Delete brush preset")
-    edDelete := g.Add("Text", "x180 y68 w170 h22 Border Center 0x200")
-    btDelete := g.Add("Button", "x356 y67 w64 h24", "Default")
+    g.Add("GroupBox", "x10 y8 w420 h130", "Rebelle shortcuts")
+    g.Add("Text", "x24 y28 w396 h44"
+        , "Delete brush preset is not set in Rebelle by default: add it in Rebelle's shortcuts. "
+        . "Favorites brushes is Shift + B in Rebelle by default. To use another shortcut, change it both here and in Rebelle.")
+    g.Add("Text", "x24 y80 w150", "Delete brush preset")
+    edDelete := g.Add("Text", "x180 y76 w170 h22 Border Center 0x200")
+    btDelete := g.Add("Button", "x356 y75 w64 h24", "Default")
+    g.Add("Text", "x24 y108 w150", "Favorites brushes")
+    edFavorites := g.Add("Text", "x180 y104 w170 h22 Border Center 0x200")
+    btFavorites := g.Add("Button", "x356 y103 w64 h24", "Default")
 
     ; ---- User shortcuts ----
-    g.Add("GroupBox", "x10 y112 w420 h56", "User shortcuts")
-    g.Add("Text", "x24 y138 w150", "Add brush / Global pad")
-    edAdd := g.Add("Text", "x180 y134 w170 h22 Border Center 0x200")
-    btAdd := g.Add("Button", "x356 y133 w64 h24", "Default")
+    g.Add("GroupBox", "x10 y144 w420 h56", "User shortcuts")
+    g.Add("Text", "x24 y170 w150", "Add brush / Global pad")
+    edAdd := g.Add("Text", "x180 y166 w170 h22 Border Center 0x200")
+    btAdd := g.Add("Button", "x356 y165 w64 h24", "Default")
 
     ; ---- Information ----
-    g.Add("GroupBox", "x10 y176 w420 h300", "Information")
-    g.Add("Edit", "x24 y196 w396 h268 ReadOnly Multi VScroll", ShortcutsInfoText())
+    g.Add("GroupBox", "x10 y208 w420 h300", "Information")
+    g.Add("Edit", "x24 y228 w396 h268 ReadOnly Multi VScroll", ShortcutsInfoText())
 
     edDelete.OnEvent("Click", (*) => StartShortcutCapture("BrushDelete"))
+    edFavorites.OnEvent("Click", (*) => StartShortcutCapture("FavoritesCategory"))
     edAdd.OnEvent("Click", (*) => StartShortcutCapture("AddPad"))
     btDelete.OnEvent("Click", (*) => (StopShortcutCapture(), ApplyShortcut("BrushDelete", GetDefaultBrushDeleteShortcut())))
+    btFavorites.OnEvent("Click", (*) => (StopShortcutCapture(), ApplyShortcut("FavoritesCategory", GetDefaultFavoritesShortcut())))
     btAdd.OnEvent("Click", (*) => (StopShortcutCapture(), ApplyShortcut("AddPad", GetDefaultAddPadShortcut())))
     g.OnEvent("Close", CloseShortcutsGui)
     g.OnEvent("Escape", CloseShortcutsGui)
 
     ShortcutsGui := g
-    ShortcutsCtrls := {BrushDelete: edDelete, AddPad: edAdd}
+    ShortcutsCtrls := {BrushDelete: edDelete, FavoritesCategory: edFavorites, AddPad: edAdd}
     RefreshShortcutsGui()
     ; Same placement as Sticky modes: centered on the monitor of Rebelle's main window
     g.Show("Hide AutoSize")
@@ -1853,11 +1859,12 @@ RefreshShortcutsGui()
         return
     try {
         ShortcutsCtrls.BrushDelete.Value := ShortcutDisplayText(GetBrushDeleteShortcut())
+        ShortcutsCtrls.FavoritesCategory.Value := ShortcutDisplayText(GetFavoritesShortcut())
         ShortcutsCtrls.AddPad.Value := ShortcutDisplayText(GetAddPadShortcut())
     }
 }
 
-; The field of a shortcut (id = "BrushDelete" or "AddPad") while it captures
+; The field of a shortcut (id = "BrushDelete", "FavoritesCategory" or "AddPad") while it captures
 ShowShortcutCapturePrompt(id)
 {
     global ShortcutsCtrls
