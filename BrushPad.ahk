@@ -4680,7 +4680,7 @@ ForgetLeftSticky(key)
 ; comes back as it was left. The color is written again (leaving put the Global color into Rebelle).
 TryReturnToLeftSticky(brush)
 {
-    global LeftSticky, LeftStickyMaxAgeMs, StickyBrushInfo, ActiveStickyKey, ActiveStickyByBrush
+    global LeftSticky, LeftStickyMaxAgeMs, StickyBrushInfo, ActiveStickyKey, ActiveStickyByBrush, GlobalTileSelected
     global StickySequenceActive, ReturnGlobalColor, StickyGlobalTileKey
     global StickyPaletteSelectionKey, StickyPaletteSelectionColor, MiniPadTintColor
     global RecallDepth, RecallSerial, LastObservedBrushKey, LastRecallTick
