@@ -9,7 +9,7 @@
 ;               zone = "live" (canvas touched since the last zone click): a color made in Rebelle changes live only.
 ; Colors are kept as they are stored (raw); this file normalizes them only to compare.
 ; A state may carry other fields (e.g. dot, water, opacity): the functions below keep them (PadStateCopy).
-; Needs NormalizeStickyHexColor and MixInfluenceColors (ColorUtils.ahk).
+; Needs NormalizeHexColor and MixColors (ColorUtils.ahk).
 
 ; A color change made in Rebelle: does it replace the origin?
 ; Zone origin: yes. Zone result: only while it is still the origin (no mix), where both are the same color.
@@ -20,7 +20,7 @@ PadTargetsOrigin(zone, result, originColor)
         return true
     if (zone != "result")
         return false
-    return result = "" || NormalizeStickyHexColor(result) = originColor
+    return result = "" || NormalizeHexColor(result) = originColor
 }
 
 ; New state of a pad after a color change made in Rebelle (rules: see SetPaletteResultCore in BrushPad.ahk).
@@ -33,7 +33,7 @@ PadTargetsOrigin(zone, result, originColor)
 ; (A color given back to the origin never resets the pad: the influence keeps its place.)
 PadColorChange(state, color, replaceInfluence)
 {
-    originColor := NormalizeStickyHexColor(state.origin)
+    originColor := NormalizeHexColor(state.origin)
     hasResult := state.result != ""
     hasInfluence := state.influence != ""
     next := PadStateCopy(state)
@@ -48,7 +48,7 @@ PadColorChange(state, color, replaceInfluence)
     if (replaceInfluence && hasInfluence && PadTargetsOrigin(state.zone, state.result, originColor)) {
         ; Zone clicked = origin (or the result while it is still the origin): the mix stays,
         ; the result follows the new origin only when there is no mix.
-        hasMix := hasResult && NormalizeStickyHexColor(state.result) != originColor
+        hasMix := hasResult && NormalizeHexColor(state.result) != originColor
         next.origin := color
         if (!hasMix)
             next.result := color          ; no mix: the result is the origin, it follows
@@ -89,21 +89,21 @@ PadEditOrigin(state, color)
     return next
 }
 
-; Multi mix of an influence drag: the mix starts from the current mix (never reset to the origin) and moves toward the
+; Multi mix of a mix gesture: the mix starts from the current mix (never reset to the origin) and moves toward the
 ; influence (rate > 0, drag to the left) or toward the origin (rate < 0, drag to the right). Always computed from the drag's base color.
 ComputeMultiMix(base, origin, influence, rate)
 {
     if (rate = 0)
         return base
     if (rate < 0)
-        return MixInfluenceColors(base, origin, -rate)
-    return MixInfluenceColors(base, influence, rate)
+        return MixColors(base, origin, -rate)
+    return MixColors(base, influence, rate)
 }
 
-; New state of a pad during or at the end of an influence drag: the influence color is kept and the result is the mix.
+; New state of a pad during or at the end of a mix gesture: the influence color is kept and the result is the mix.
 ; The origin does not change; the remembered zone becomes the result (where the dot is).
 ;   state  : the pad's state before
-PadInfluenceMix(state, influence, mix)
+PadMixResult(state, influence, mix)
 {
     next := PadStateCopy(state)
     next.result := mix, next.influence := influence, next.resetZone := false
@@ -119,12 +119,12 @@ PadInfluenceMix(state, influence, mix)
 ; Returns {color, isInfluence, zone}; zone "" = nothing to remember.
 PadClickZone(state, zone)
 {
-    originColor := NormalizeStickyHexColor(state.origin)
+    originColor := NormalizeHexColor(state.origin)
     ; The live zone is always a zone of its own; without a live color yet it gives the dot's color.
     if (zone = "live") {
         live := (state.HasOwnProp("live") && state.live != "") ? state.live
             : PadDotColor(state, state.HasOwnProp("dot") ? state.dot : "")
-        return {color: NormalizeStickyHexColor(live), isInfluence: false, zone: "live"}
+        return {color: NormalizeHexColor(live), isInfluence: false, zone: "live"}
     }
     ; Pad without influence: no zone to remember, except to leave the live zone (the default target, influence)
     leaveLive := (state.zone = "live") ? "influence" : ""
@@ -134,8 +134,8 @@ PadClickZone(state, zone)
     if (zone = "origin")
         return {color: originColor, isInfluence: false, zone: remembered}
     if (zone = "result")
-        return {color: NormalizeStickyHexColor(state.result), isInfluence: false, zone: remembered}
-    return {color: NormalizeStickyHexColor(state.influence), isInfluence: true, zone: remembered}
+        return {color: NormalizeHexColor(state.result), isInfluence: false, zone: remembered}
+    return {color: NormalizeHexColor(state.influence), isInfluence: true, zone: remembered}
 }
 
 ; New state of a pad after a touch on the canvas (Rebelle's GLWidget): the live zone becomes the target,
@@ -189,13 +189,13 @@ PadAcceptsDot(state, color)
 {
     if (color = "")
         return false
-    color := NormalizeStickyHexColor(color)
+    color := NormalizeHexColor(color)
     for field in ["origin", "result", "influence"] {
-        if (state.%field% != "" && color = NormalizeStickyHexColor(state.%field%))
+        if (state.%field% != "" && color = NormalizeHexColor(state.%field%))
             return true
     }
     ; Live zone targeted: the dot can also show live
-    return PadShowsLive(state) && color = NormalizeStickyHexColor(state.live)
+    return PadShowsLive(state) && color = NormalizeHexColor(state.live)
 }
 
 ; Color of the dot of a pad: the live while the live zone is the target, else the remembered one when
@@ -204,10 +204,10 @@ PadAcceptsDot(state, color)
 PadDotColor(state, remembered)
 {
     if (PadShowsLive(state))
-        return NormalizeStickyHexColor(state.live)
+        return NormalizeHexColor(state.live)
     if (PadAcceptsDot(state, remembered))
-        return NormalizeStickyHexColor(remembered)
-    return NormalizeStickyHexColor(state.result != "" ? state.result : state.origin)
+        return NormalizeHexColor(remembered)
+    return NormalizeHexColor(state.result != "" ? state.result : state.origin)
 }
 
 ; Water to write for a pipette: the target keeps its own water when the source or the target has none (0).
@@ -264,9 +264,9 @@ PadRebellePercent(value)
 ; Non-empty colors are normalized ("RRGGBB"); the origin always is.
 PadRenderColors(origin, result, influence)
 {
-    color := NormalizeStickyHexColor(origin)
-    newColor := result != "" ? NormalizeStickyHexColor(result) : ""
-    influenceColor := influence != "" ? NormalizeStickyHexColor(influence) : ""
+    color := NormalizeHexColor(origin)
+    newColor := result != "" ? NormalizeHexColor(result) : ""
+    influenceColor := influence != "" ? NormalizeHexColor(influence) : ""
     if (newColor != "" && newColor = color && influenceColor = "")
         newColor := ""
     return {color: color, newColor: newColor, influenceColor: influenceColor}
@@ -276,4 +276,31 @@ PadRenderColors(origin, result, influence)
 PadBadgeState(isSelected, isLast)
 {
     return isSelected ? 1 : (isLast ? 2 : 0)
+}
+
+; The Sticky that takes the place of a deleted one in the Mini Sticky pad: same brush first, then same category,
+; then any other; each time the previous one, otherwise the next one. "" if there is no other Sticky.
+; entries: every Sticky in list order ({key, brushKey, category}), the deleted one included.
+PadReplacementKey(entries, deletedKey)
+{
+    deleted := ""
+    for entry in entries {
+        if (entry.key = deletedKey)
+            deleted := entry
+    }
+    if (!IsObject(deleted))
+        return ""
+
+    bestKey := "", bestRank := 0, isAfter := false
+    for entry in entries {
+        if (entry.key = deletedKey) {
+            isAfter := true
+            continue
+        }
+        rank := entry.brushKey = deleted.brushKey ? 3 : (entry.category = deleted.category ? 2 : 1)
+        ; before the deleted one, the last of equal rank wins (the closest); after it, only a better rank does
+        if (rank > bestRank || (rank = bestRank && !isAfter))
+            bestKey := entry.key, bestRank := rank
+    }
+    return bestKey
 }

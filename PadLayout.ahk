@@ -441,3 +441,39 @@ PadPlacePalette(mon, x, y, w, h, centerOnFirstShow)
     y := (h <= mon.b - mon.t) ? Max(mon.t, Min(y, mon.b - h)) : mon.t
     return {x: Max(mon.l, Min(x, mon.r - w)), y: y}
 }
+
+; ---- Water axis ----------------------------------------------------------------------------
+; Horizontal place of a water value on a pad, in percent of its zone from the left (0..100), at the middle of
+; its 1% cell. 0 = no water: centered.
+PadWaterToPct(water)
+{
+    return water > 0 ? Max(0, Min(100, water - 0.5)) : 50
+}
+
+; Water (1..100) at a horizontal place of the pad (percent of its zone from the left, clamped first).
+; Exact inverse of PadWaterToPct for 1..100.
+PadPctToWater(pct)
+{
+    return Min(100, Floor(Max(0, Min(100, pct))) + 1)
+}
+
+; ---- Opacity axis --------------------------------------------------------------------------
+; Vertical place of an opacity on a pad, in percent of its zone from the top (0..100), at the middle of
+; its 1% cell. Normal: 1 at the top, 100 at the bottom. maxAtTop: 100 at the top, 1 at the bottom.
+PadOpacityToPct(opacity, maxAtTop := false)
+{
+    pct := opacity - 0.5
+    if (maxAtTop)
+        pct := 100 - pct
+    return Max(0, Min(100, pct))
+}
+
+; Opacity (0..100) at a vertical place of the pad (percent of its zone from the top, clamped first).
+; Exact inverse of PadOpacityToPct for 1..100, same axis rule.
+PadPctToOpacity(pct, maxAtTop := false)
+{
+    pct := Max(0, Min(100, pct))
+    if (maxAtTop)
+        pct := 100 - pct
+    return Max(0, Min(100, Floor(pct) + 1))
+}

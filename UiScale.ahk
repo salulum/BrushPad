@@ -7,24 +7,16 @@
 ; value in pixels. Derived sizes (strip, zones...) are computed from the pad size so
 ; that the proportions stay exact at any scale.
 ;
-; The scale is read once, when the script starts, from the settings file:
+; The saved scale is applied when the script starts (LoadUiScale, PadStore.ahk), from the settings file:
 ;   [StickyDisplay]
 ;   Scale=150
 ; (a percentage between 50 and 300; 100 or a missing/invalid value = normal size).
-; At 100 every function returns exactly the value that used to be a literal in the main
-; script. Changing the value needs a restart of the script for now.
+; It can be changed while the script runs ("BrushPad UI" window): ApplyUiScale (PadView.ahk) rebuilds the windows.
 ; =====================================================================
 
 global UiScaleMin := 50
 global UiScaleMax := 300
-global UiScalePercent := UiLoadScale()
-
-; Same file as StickyPresetsFile in the main script (that variable does not exist yet
-; when this file is included, so the path is repeated here).
-UiLoadScale()
-{
-    return UiClampScale(IniRead(A_ScriptDir . "\StickyBrushPresets.ini", "StickyDisplay", "Scale", "100"))
-}
+global UiScalePercent := 100            ; the saved scale is set by the main script, before any size is computed
 
 ; Any text or number -> an integer between UiScaleMin and UiScaleMax (100 if not a number).
 UiClampScale(value)
@@ -37,7 +29,7 @@ UiClampScale(value)
     return Max(UiScaleMin, Min(UiScaleMax, Round(value)))
 }
 
-; Applies a new scale while the script runs (the caller rebuilds the windows afterwards).
+; Applies a scale: the saved one at start, or a new one while the script runs (the caller then rebuilds the windows).
 UiSetScale(percent)
 {
     global UiScalePercent
@@ -116,7 +108,7 @@ UiStripZoneEnd(index, height := 0)
     return Round(height * baseEnds[index] / 102)
 }
 
-; Left edge of the Sticky half of the top zone (+): left of it = add a Global, right of it = add a Sticky
+; Left edge of the Sticky half of the top zone: left of it = G (add a Global), right of it = B (add a Sticky)
 ; (16.5 of the 34 px of the strip at 100 %, scaled like the zones).
 UiStripSplitX(width := 0)
 {

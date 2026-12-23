@@ -24,14 +24,14 @@
 ;   Color   TryReadCurrentHex, ReadHexColorFast, GetLastHexColor, WriteHexColor, EnsureHexElement, HasHexField
 ;   Water / opacity  ReadWater, ReadOpacity, ReadBrushOpacityFresh, TryReadBrushValues,
 ;            WriteBrushValues, SetPropsElementsForCategory, EnsurePropsElements,
-;            PropsElementsMissing, HasOpacityField
+;            PropsElementsMissing, HasOpacityField, CurrentToolHasNoWater
 ;   Tool     GetLastToolId, GetLastToolCategory
 ;   Canvas and panels  IsPointOnRebelleCanvas, IsPointInPaintModesPanel, GetColorDragTarget,
 ;            RefreshUiAState
-; Every other function is internal. Moved here without any change of code. What this file still takes from the main script:
+; Every other function is internal. What this file still takes from the main script:
 ;   Utility functions kept outside on purpose (generic, not Rebelle-specific): ShowOSD (message on
-;     screen, PadView.ahk); NormalizeBrushName (text), SafeMapDelete (Map helper),
-;     IsPhysicalLButtonDown (mouse state), all three in BrushPad.ahk; PadRebellePercent (PadModel.ahk).
+;     screen, PadView.ahk); NormalizeBrushName (text, PadData.ahk); SafeMapDelete (Map helper,
+;     BrushPad.ahk); IsPhysicalLButtonDown (mouse state, PadInput.ahk); PadRebellePercent (PadModel.ahk).
 ;   No call into the Sticky data: the name of a Favorites copy is mapped back to its original brush
 ;     by the function the script gives once at start (SetFavoriteNameLookup).
 ;   No global of the main script is read or written here. LastHexColor (HEX read last) is declared and used
@@ -775,7 +775,7 @@ CacheCurrentBrush(brush, navHwnd, searchedAllWindows := false)
         LastBrushSearch := A_TickCount
 }
 
-; Periodic read of the current brush (SyncDotColor), at its own pace: another Rebelle window or no brush
+; Periodic read of the current brush (SyncWithRebelle), at its own pace: another Rebelle window or no brush
 ; panel known = search every window (at most every 500 ms); otherwise a quick read in the brush panel
 ; window (every 450 ms) and a full search every second. Returns the cached brush ("" = none).
 ; While Alt is held (Rebelle's pipette, rule 11), Rebelle shows its pipette tool: not a brush change,
@@ -820,7 +820,7 @@ RefreshCurrentBrush(hwnd)
     return CachedBrushInfo
 }
 
-; Is a brush cached for this Rebelle window? (SyncDotColor may then skip its reads while nothing was touched)
+; Is a brush cached for this Rebelle window? (SyncWithRebelle may then skip its reads while nothing was touched)
 IsBrushCacheFresh(hwnd)
 {
     global CachedBrushInfo, CachedBrushHwnd
@@ -1558,7 +1558,7 @@ GetSelectedListItemName(panel)
 ;   source "list"     : selected item of the category list
 ;   source "favorite" : selected item of Favorites (a Sticky brush); favoriteName = its full name,
 ;                       and the returned name/key follow the Sticky stored for that Favorites brush
-; Only the periodic read of SyncDotColor uses the cache; every other caller keeps the plain search
+; Only the periodic read of SyncWithRebelle uses the cache; every other caller keeps the plain search
 ; (script-driven changes are not physical input, so a cached "absent" could be stale for them).
 GetBrushListPanel(panelId, periodic, hwnd := 0, knownRoot := "")
 {

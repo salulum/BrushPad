@@ -6,9 +6,9 @@
 ;   - pad drawing (RenderPadSurfaceGdip) and the Big / Mini wrappers
 ;   - pad shape (CoinsArrondisA.svg): rounded outline, 1 px light outline and drop shadow
 ; No UIA / Rebelle access here: only drawing.
-; Shared globals read from the main script: PadBandCount, StickyColors,
-;   GlobalColorBase, StickyGlobalTileKey, MiniPadRenderCache, MiniPadLastRender.
-; Helpers called from the main script: NormalizeStickyHexColor, GetStickyBackground.
+; Shared globals read from the main script: PadBandCount, OpacityMaxAtTop,
+;   GlobalColorBase, LastGlobalKey, MiniPadRenderCache, MiniPadLastRender.
+; Helpers called from the main script: NormalizeHexColor, GetStickyBackground.
 ; =====================================================================
 
 global DropLevelSvgFile := A_ScriptDir . "\img\DropLevel.svg"
@@ -134,6 +134,9 @@ GetDropLevelSvgData()
     lastOpacity := Float(lastOpacityMatch[1])
     if (firstOpacity < 0 || firstOpacity > 1 || lastOpacity < 0 || lastOpacity > 1)
         throw Error("DropLevel.svg gradient opacity must be between 0 and 1.")
+    ; the white highlight: its opacity (fill-opacity and / or opacity, style or attribute; 1 when none)
+    highlightOpacity := GetSvgOpacity(highlightPath, highlightStyle, "fill-opacity")
+        * GetSvgOpacity(highlightPath, highlightStyle, "opacity")
 
     viewBoxParts := StrSplit(Trim(RegExReplace(
         StrReplace(String(xml.documentElement.getAttribute("viewBox")), ",", " "), "\s+", " ")), " ")
@@ -161,9 +164,25 @@ GetDropLevelSvgData()
         gradientY2: Float(gradient.getAttribute("y2")),
         gradientMatrix: gradientMatrix,
         gradientAlpha1: Round(firstOpacity * 255),
-        gradientAlpha2: Round(lastOpacity * 255)
+        gradientAlpha2: Round(lastOpacity * 255),
+        highlightAlpha: Round(highlightOpacity * 255)
     }
     return DropLevelSvgData
+}
+
+; Opacity property (0..1) of an SVG node: from its style first, then its attribute; 1 when absent.
+; Throws when the value is not a number between 0 and 1.
+GetSvgOpacity(node, style, name)
+{
+    if RegExMatch(style, "i)(?:^|;)\s*" . name . "\s*:\s*([^;]+)", &m)
+        text := Trim(m[1])
+    else
+        text := Trim(String(node.getAttribute(name)))
+    if (text = "")
+        return 1
+    if (!IsNumber(text) || Float(text) < 0 || Float(text) > 1)
+        throw Error("DropLevel.svg highlight " . name . " must be between 0 and 1.")
+    return Float(text)
 }
 
 GetSvgPathTransforms(pathNode)
@@ -260,12 +279,15 @@ CreateDropLevelSvgPath(pathData, transforms, map)
     }
 }
 
-GetDropLevelSvgPaths(size)
+; flipHighlight: the white highlight mirrored top / bottom (option "Max opacity at top": the light stays on the
+; light bands). Cached per size and direction.
+GetDropLevelSvgPaths(size, flipHighlight := false)
 {
     global DropLevelSvgPaths
 
-    if DropLevelSvgPaths.Has(size)
-        return DropLevelSvgPaths[size]
+    cacheKey := size . "|" . (flipHighlight ? 1 : 0)
+    if DropLevelSvgPaths.Has(cacheKey)
+        return DropLevelSvgPaths[cacheKey]
 
     data := GetDropLevelSvgData()
     border := 1
@@ -283,6 +305,8 @@ GetDropLevelSvgPaths(size)
     highlightPath := 0
     try {
         highlightPath := CreateDropLevelSvgPath(data.highlightPathData, data.highlightPathTransforms, map)
+        if (flipHighlight)
+            FlipPathVertically(highlightPath, colorPath)
         gradientTransforms := [data.gradientMatrix]
         for transform in data.colorPathTransforms
             gradientTransforms.Push(transform)
@@ -294,15 +318,34 @@ GetDropLevelSvgPaths(size)
             gradientStart: gradientStart,
             gradientEnd: gradientEnd,
             alpha1: data.gradientAlpha1,
-            alpha2: data.gradientAlpha2
+            alpha2: data.gradientAlpha2,
+            highlightAlpha: data.highlightAlpha
         }
-        DropLevelSvgPaths[size] := paths
+        DropLevelSvgPaths[cacheKey] := paths
         return paths
     } catch as err {
         if (highlightPath)
             DllCall("gdiplus\GdipDeletePath", "Ptr", highlightPath, "UInt")
         DllCall("gdiplus\GdipDeletePath", "Ptr", colorPath, "UInt")
         throw err
+    }
+}
+
+; Mirrors a GDI+ path top / bottom around the vertical center of axisPath (the drop: symmetric itself).
+FlipPathVertically(path, axisPath)
+{
+    bounds := Buffer(16, 0)
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipGetPathWorldBounds", "Ptr", axisPath, "Ptr", bounds
+        , "Ptr", 0, "Ptr", 0, "UInt"), "measure the drop")
+    centerY := NumGet(bounds, 4, "Float") + NumGet(bounds, 12, "Float") / 2
+    matrix := 0
+    EnsurePadGdipStatus(DllCall("gdiplus\GdipCreateMatrix2", "Float", 1, "Float", 0, "Float", 0, "Float", -1
+        , "Float", 0, "Float", 2 * centerY, "Ptr*", &matrix, "UInt"), "create the highlight mirror")
+    try {
+        EnsurePadGdipStatus(DllCall("gdiplus\GdipTransformPath", "Ptr", path, "Ptr", matrix, "UInt")
+            , "mirror the highlight")
+    } finally {
+        DllCall("gdiplus\GdipDeleteMatrix", "Ptr", matrix, "UInt")
     }
 }
 
@@ -769,12 +812,12 @@ FillDropLevelSvg(graphics, paths, hex, size, x, width)
 
 RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
-    global PadBandCount, PadContourColor, PadShapePixelOffset, PadDrawHighlight
+    global PadBandCount, PadContourColor, PadShapePixelOffset, PadDrawHighlight, OpacityMaxAtTop
 
     EnsurePadGdipStarted()
-    tint := NormalizeStickyHexColor(tint)
-    newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
-    influenceTint := (influenceTint = "") ? "" : NormalizeStickyHexColor(influenceTint)
+    tint := NormalizeHexColor(tint)
+    newTint := (newTint = "") ? "" : NormalizeHexColor(newTint)
+    influenceTint := (influenceTint = "") ? "" : NormalizeHexColor(influenceTint)
     if (newTint = tint && !(paletteLayout && influenceTint != ""))
         newTint := ""
     if (!paletteLayout)
@@ -792,7 +835,7 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
     inner := size - 2 * border
     if (inner < 1 || PadBandCount < 1)
         throw Error("Invalid pad dimensions or opacity-band count.")
-    paths := GetDropLevelSvgPaths(size)
+    paths := GetDropLevelSvgPaths(size, OpacityMaxAtTop)
     axis := GetPadShapeAxis(size)
     shadow := GetPadShadowBuffer(size)
     ; Layer 1: the shadow, already transparent where the pad is. The pad is drawn over it.
@@ -850,7 +893,8 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
                 height := bandBottom - bandTop
                 if (height <= 0)
                     continue
-                alpha := Round((band + 1) * 255 / PadBandCount)
+                ; the fullest band sits where the opacity is highest (bottom, or top with "Max opacity at top")
+                alpha := Round((OpacityMaxAtTop ? PadBandCount - band : band + 1) * 255 / PadBandCount)
 
                 DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", PadColorWithAlpha(tint, alpha))
                 if (newTint = "") {
@@ -888,7 +932,7 @@ RenderPadSurfaceGdip(surface, tint, newTint := "", influenceTint := "", paletteL
             }
 
             if (PadDrawHighlight) {
-                DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", 0xFFFFFFFF)
+                DllCall("gdiplus\GdipSetSolidFillColor", "Ptr", brush, "UInt", (paths.highlightAlpha << 24) | 0xFFFFFF)
                 DllCall("gdiplus\GdipFillPath", "Ptr", graphics, "Ptr", brush, "Ptr", paths.highlightPath, "UInt")
             }
 
@@ -971,9 +1015,9 @@ DestroyPadSurface(surface)
 
 RenderPadSurface(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
-    tint := NormalizeStickyHexColor(tint)
-    newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
-    influenceTint := (influenceTint = "") ? "" : NormalizeStickyHexColor(influenceTint)
+    tint := NormalizeHexColor(tint)
+    newTint := (newTint = "") ? "" : NormalizeHexColor(newTint)
+    influenceTint := (influenceTint = "") ? "" : NormalizeHexColor(influenceTint)
     if (newTint = tint && !(paletteLayout && influenceTint != ""))
         newTint := ""
     if (!paletteLayout)
@@ -991,11 +1035,11 @@ RenderPadSurface(surface, tint, newTint := "", influenceTint := "", paletteLayou
 
 RenderXYPadSurface(surface, tint, newTint := "", influenceTint := "", paletteLayout := false)
 {
-    global MiniPadRenderCache
+    global MiniPadRenderCache, OpacityMaxAtTop
 
-    tint := NormalizeStickyHexColor(tint)
-    newTint := (newTint = "") ? "" : NormalizeStickyHexColor(newTint)
-    influenceTint := (influenceTint = "") ? "" : NormalizeStickyHexColor(influenceTint)
+    tint := NormalizeHexColor(tint)
+    newTint := (newTint = "") ? "" : NormalizeHexColor(newTint)
+    influenceTint := (influenceTint = "") ? "" : NormalizeHexColor(influenceTint)
     if (newTint = tint && !(paletteLayout && influenceTint != ""))
         newTint := ""
     if (!paletteLayout)
@@ -1007,7 +1051,7 @@ RenderXYPadSurface(surface, tint, newTint := "", influenceTint := "", paletteLay
     size := surface.size
     win := surface.win          ; the window holds the pad plus its shadow margin
     bg := GetStickyBackground()
-    cacheKey := tint . "|" . newTint . "|" . influenceTint . "|" . paletteLayout . "|" . bg . "|" . size
+    cacheKey := tint . "|" . newTint . "|" . influenceTint . "|" . paletteLayout . "|" . bg . "|" . size . "|" . OpacityMaxAtTop
     if (MiniPadRenderCache.Has(cacheKey)) {
         DllCall("RtlMoveMemory", "Ptr", surface.bits, "Ptr", MiniPadRenderCache[cacheKey]
             , "UPtr", win * win * 4)

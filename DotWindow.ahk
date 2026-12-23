@@ -13,16 +13,15 @@
 
 global DotDiameter := 0                 ; size of the dot, outline included (set by ApplyDotMetrics)
 global DotBorderWidth := 1              ; the 1 px outline
-global DotOuterWidth := 0               ; no ring outside the dot any more (kept: BrushPad.ahk adds it to DotDiameter)
+global DotOuterWidth := 0               ; ring outside the dot: none (added to DotDiameter wherever the size of the dot is needed)
 global DotShapeSvgFile := A_ScriptDir . "\img\PastilleArrondis.svg"
 global DotContourColor := "c2c2c2"      ; the 1 px outline of the dot (opaque)
 global DotShadowAlpha := 0.15           ; opacity of the shadow at the edge of the dot (0 to 1)
 global DotShadowPower := 2.0            ; fall-off: 1 = linear, 2 = softer, 3 = shorter
 global TintWidth := 0
 global OpacityWidth := 0
-ApplyDotMetrics()
 
-; Sizes of the dot at the current UI scale (UiScale.ahk). Also called when the scale changes: the
+; Sizes of the dot at the current UI scale (UiScale.ahk). Called at start, and when the scale changes: the
 ; dot window must then be rebuilt (CreateDotGui).
 ApplyDotMetrics()
 {
@@ -43,7 +42,8 @@ DotShapeSize()
 
 ; The one dot used by Big and Mini: a rounded shape with a 1 px outline and a shadow, a narrow band with
 ; the pure color and a main zone with the color as it comes out at the current opacity (simulated
-; on white). The window is the dot plus the room of its shadow; it is click-through.
+; on white). The window is the dot plus the room of its shadow. It takes the presses on the dot for its pad
+; (GetPressWindow, DotWindowHitTest in PadInput.ahk) and is never activated (0x08000000).
 BuildDotWindow(tintColor, appliedColor)
 {
     global DotShapeSvgFile
@@ -51,7 +51,7 @@ BuildDotWindow(tintColor, appliedColor)
     size := DotShapeSize()
     margin := PadShadowMargin(size, DotShapeSvgFile)
     win := size + 2 * margin
-    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x80020")
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08080000")
     g.MarginX := 0, g.MarginY := 0
     g.Show(Format("Hide x0 y0 w{} h{}", win, win))
     try {
@@ -170,7 +170,7 @@ PaintDotWindow(hwnd, tintColor, appliedColor)
 }
 
 ; Half of the dot WINDOW (dot + shadow room): its center sits on the pad position. The dot itself
-; is centered in it; to test a click on the dot, use (DotDiameter + 2 * DotOuterWidth) / 2.
+; is centered in it; to test a click on the dot, use IsPointOnPadDot (PadInput.ahk).
 DotHalf()
 {
     global DotShapeSvgFile
@@ -186,9 +186,9 @@ CreateDotGui(pColor, aColor, updateLiveState := true)
     global MiniPadLastDotColor, MiniPadLastDotAppliedColor
     static liveDots := []          ; every window this function built and still owns
 
-    ; Atomic: building a Gui lets other timers run (TrackPadGesture, SyncDotColor,
-    ; MoveDotToPad all end up here). A second call used to see DotGui empty, build another
-    ; window, and the first call then overwrote DotGui: the second dot was orphaned for good.
+    ; Atomic: building a Gui lets other timers run (TrackPadGesture, SyncWithRebelle,
+    ; MoveDotToPad all end up here). Otherwise a second call could see DotGui empty and build another
+    ; window, which the first call would then leave on the screen for good.
     wasCritical := A_IsCritical
     Critical "On"
     try {

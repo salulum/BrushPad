@@ -6,12 +6,12 @@
 ; Dependency: SpectralMixHex (SpectralMix.ahk, left untouched: MIT-licensed code). No global of another file.
 ; =====================================================================
 
-global InfluenceMixModel := "Spectral"  ; "Spectral" = paint-like mix (SpectralMix.ahk); "Linear" = plain blend, to compare
+global ColorMixModel := "Spectral"  ; "Spectral" = paint-like mix (SpectralMix.ahk); "Linear" = plain blend, to compare
 
 ; ---- Hex normalization ------------------------------------------------------------------
 ; Any "#RRGGBB" / "0xRRGGBB" / "rrggbb" -> "RRGGBB"; anything else gives white (a safety net only:
 ; stored pad colors are already valid, see ReadPadSection / PadSavedState).
-NormalizeStickyHexColor(color)
+NormalizeHexColor(color)
 {
     color := StrUpper(Trim(String(color)))
     color := RegExReplace(color, "^(#|0X)")
@@ -30,7 +30,7 @@ NormalizeStickyBackgroundHex(value)
 ; The color as it comes out at this opacity (0-100), simulated on white.
 BlendColorWithWhite(hexColor, opacity)
 {
-    hexColor := NormalizeStickyHexColor(hexColor)
+    hexColor := NormalizeHexColor(hexColor)
     opacity := Max(0, Min(100, opacity))
     factor := opacity / 100
 
@@ -45,23 +45,23 @@ BlendColorWithWhite(hexColor, opacity)
     return Format("{:02X}{:02X}{:02X}", r, g, b)
 }
 
-; ---- Influence mix ----------------------------------------------------------------------
-; origin, influence: "RRGGBB"; rate: the quantity of paint B added, 0 (origin only) .. 1 (influence only).
+; ---- Color mix --------------------------------------------------------------------------
+; base: the color to change, added: the color poured into it, "RRGGBB"; rate: 0 (base only) .. 1 (added only).
 ; Returns "RRGGBB". The two ends come back exactly. Model: see SpectralMix.ahk (Kubelka-Munk).
-MixInfluenceColors(origin, influence, rate)
+MixColors(base, added, rate)
 {
-    global InfluenceMixModel
+    global ColorMixModel
 
     rate := Max(0, Min(1, rate))
-    if (InfluenceMixModel = "Linear")
-        return MixInfluenceColorsLinear(origin, influence, rate)
-    return SpectralMixHex(origin, influence, rate)
+    if (ColorMixModel = "Linear")
+        return MixColorsLinear(base, added, rate)
+    return SpectralMixHex(base, added, rate)
 }
 
 ; Plain blend channel by channel (the first, temporary version): kept to compare with the paint-like mix.
-MixInfluenceColorsLinear(origin, influence, rate)
+MixColorsLinear(base, added, rate)
 {
-    a := Integer("0x" . origin), b := Integer("0x" . influence)
+    a := Integer("0x" . base), b := Integer("0x" . added)
     result := 0
     for shift in [16, 8, 0] {
         ca := (a >> shift) & 0xFF, cb := (b >> shift) & 0xFF
