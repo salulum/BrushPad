@@ -20,6 +20,18 @@
 
 #SingleInstance Force
 
+CheckImageFolder()                      ; before the includes: nothing is loaded or drawn without the images
+
+; Stops with a readable message when the image folder is missing (e.g. the .exe copied alone).
+CheckImageFolder()
+{
+    if DirExist(A_ScriptDir . "\img")
+        return
+    Suspend(true)                       ; the click on OK must not run the mouse hotkeys: their globals are not set yet
+    MsgBox("The 'img' folder is missing.`n`nIt must be next to BrushPad:`n" . A_ScriptDir, "BrushPad", "Iconx")
+    ExitApp
+}
+
 #Include <UIA>
 #Include %A_ScriptDir%\UiScale.ahk   ; size of the Sticky interface (one scale, every metric)
 #Include %A_ScriptDir%\PadRender.ahk   ; GDI+ pad rendering + SVG relief
